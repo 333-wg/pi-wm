@@ -3,7 +3,11 @@ import { openApp, startWebApp, stopWebApp } from "./harness.js";
 
 let webUrl: string;
 test.beforeAll(async () => {
-	webUrl = await startWebApp({ WUMING_DEPLOYMENT_MODE: "local_device", WUMING_TERMINAL_MODE: "host" });
+	webUrl = await startWebApp({
+		WUMING_DEPLOYMENT_MODE: "local_device",
+		WUMING_TERMINAL_MODE: "host",
+		WUMING_MAX_TERMINALS: "1",
+	});
 });
 test.afterAll(async () => {
 	await stopWebApp();
@@ -36,6 +40,11 @@ test("keeps the real shell across navigation and disconnection, closes explicitl
 	if (process.platform === "win32")
 		await page.addInitScript(() => localStorage.setItem("wuming.terminal.shell", "cmd"));
 	await openApp(page, webUrl);
+	const dialogs: string[] = [];
+	page.on("dialog", async (dialog) => {
+		dialogs.push(dialog.message());
+		await dialog.dismiss();
+	});
 	const composer = page.getByRole("textbox", { name: "消息", exact: true });
 	await composer.fill("保留这条未发送的草稿");
 	await page.getByRole("tab", { name: "终端", exact: true }).click();
@@ -61,7 +70,7 @@ test("keeps the real shell across navigation and disconnection, closes explicitl
 	await command(page, process.platform === "win32" ? "set TERMINAL_KEEP=retained" : "export TERMINAL_KEEP=retained");
 	await command(page, `node -e "console.log('BEFORE'+'-SWITCH')"`);
 	await expect(panel.locator(".xterm-rows")).toContainText("BEFORE-SWITCH");
-	await page.getByRole("button", { name: "收起终端面板", exact: true }).click();
+	await page.getByRole("tab", { name: "终端", exact: true }).click();
 	await expect(dock).toBeHidden();
 	await expect(composer).toHaveValue("保留这条未发送的草稿");
 	await composer.fill("/terminal");
@@ -93,15 +102,30 @@ test("keeps the real shell across navigation and disconnection, closes explicitl
 		expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
 	}
 	await page.screenshot({ path: "test-results/terminal-mobile.png" });
-	page.once("dialog", (dialog) => dialog.accept());
 	await panel.getByRole("button", { name: "关闭终端", exact: true }).click();
 	await expect(panel.getByRole("status")).toHaveText("已关闭");
 	await panel.getByRole("button", { name: "新建终端", exact: true }).click();
 	await expect(panel.getByRole("status")).toHaveText("就绪");
 	await command(page, `node -e "console.log('NEW'+'-'+String(process.env.TERMINAL_KEEP))"`);
 	await expect(panel.locator(".xterm-rows")).toContainText("NEW-undefined");
-	await page.getByRole("button", { name: "收起终端面板", exact: true }).click();
+	await command(
+		page,
+		process.platform === "win32" ? "set TERMINAL_KEEP=close-panel" : "export TERMINAL_KEEP=close-panel"
+	);
+	await page.getByRole("button", { name: "关闭终端面板", exact: true }).click();
 	await expect(dock).toBeHidden();
+	await expect(page.locator(".terminal-status")).toHaveText("已关闭");
+	await page.getByRole("tab", { name: "终端", exact: true }).click();
+	await expect(panel.getByRole("status")).toHaveText("已关闭");
+	await panel.getByRole("button", { name: "新建终端", exact: true }).click();
+	// The gateway only allows one terminal: this also proves closing released its slot.
+	await expect(panel.getByRole("status")).toHaveText("就绪");
+	await command(page, `node -e "console.log('PANEL'+'-'+String(process.env.TERMINAL_KEEP))"`);
+	await expect(panel.locator(".xterm-rows")).toContainText("PANEL-undefined");
+	await page.getByRole("button", { name: "关闭终端面板", exact: true }).click();
+	await expect(dock).toBeHidden();
+	await expect(page.locator(".terminal-status")).toHaveText("已关闭");
+	expect(dialogs).toEqual([]);
 	await page.getByRole("tab", { name: "对话", exact: true }).click();
 	await expect(composer).toBeVisible();
 });

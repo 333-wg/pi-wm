@@ -5,6 +5,8 @@ import type { AgentTeam } from "@wuming/protocol";
 /** All claims, mailbox writes and replay frames commit in the same transaction. */
 export class AgentTeamStore {
 	readonly db: DatabaseSync;
+	#onChange: ((team: AgentTeam) => void) | undefined;
+
 	constructor(path: string) {
 		this.db = new DatabaseSync(path);
 		this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
@@ -12,6 +14,18 @@ export class AgentTeamStore {
 			CREATE TABLE IF NOT EXISTS agent_team_history(team_id TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(team_id,revision));
 			CREATE TABLE IF NOT EXISTS agent_team_actions(team_id TEXT NOT NULL, action_id TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(team_id,action_id));`);
 	}
+
+	setChangeListener(listener: ((team: AgentTeam) => void) | undefined): void {
+		this.#onChange = listener;
+	}
+	#notify(team: AgentTeam): void {
+		try {
+			this.#onChange?.(team);
+		} catch (error) {
+			console.error("Team update notification failed", error);
+		}
+	}
+
 	list(): AgentTeam[] {
 		return this.db
 			.prepare("SELECT state FROM agent_teams ORDER BY rowid")
@@ -45,6 +59,7 @@ export class AgentTeamStore {
 			this.db.prepare("INSERT INTO agent_teams VALUES(?,?,?)").run(team.id, team.sessionId, json);
 			this.db.prepare("INSERT INTO agent_team_history VALUES(?,?,?)").run(team.id, team.revision, deflateSync(json));
 			this.db.exec("COMMIT");
+			this.#notify(team);
 		} catch (error) {
 			this.db.exec("ROLLBACK");
 			throw error;
@@ -73,6 +88,7 @@ export class AgentTeamStore {
 					.prepare("INSERT INTO agent_team_actions VALUES(?,?,?)")
 					.run(team.id, actionId, JSON.stringify(result ?? null));
 			this.db.exec("COMMIT");
+			this.#notify(team);
 			return result;
 		} catch (error) {
 			this.db.exec("ROLLBACK");

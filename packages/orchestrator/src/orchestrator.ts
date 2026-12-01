@@ -855,8 +855,6 @@ function compactionMemories(
 	createdAt: number
 ): DurableMemory[] {
 	if (records.length > 32) throw new OrchestratorError("conflict", "Runtime produced too many compaction records");
-	const fromItemId = snapshot.transcript[0]?.id;
-	const throughItemId = snapshot.transcript.at(-1)?.id;
 	return records.map((record) =>
 		createDurableMemory({
 			id: idFactory(),
@@ -867,8 +865,37 @@ function compactionMemories(
 			summary: record.summary.slice(0, 20_000),
 			source: {
 				revision: snapshot.revision,
-				...(fromItemId === undefined ? {} : { fromItemId }),
-				...(throughItemId === undefined ? {} : { throughItemId }),
+				...(() => {
+					const firstKeptIndex =
+						record.firstKeptEntryId === undefined
+							? -1
+							: snapshot.transcript.findIndex((item) => item.id === record.firstKeptEntryId);
+					const sourceItems =
+						firstKeptIndex > 0
+							? snapshot.transcript.slice(0, firstKeptIndex)
+							: record.source?.fromItemId || record.source?.throughItemId
+								? snapshot.transcript.filter(
+										(item) =>
+											(record.source?.fromItemId === undefined || item.id >= record.source.fromItemId) &&
+											(record.source?.throughItemId === undefined || item.id <= record.source.throughItemId)
+									)
+								: [];
+					const fromItemId = sourceItems[0]?.id ?? record.source?.fromItemId;
+					const throughItemId = sourceItems.at(-1)?.id ?? record.source?.throughItemId;
+					const digest =
+						record.source?.digest ??
+						(sourceItems.length > 0
+							? createHash("sha256")
+									.update(JSON.stringify(sourceItems.map((item) => ({ id: item.id, type: item.type, createdAt: item.createdAt }))))
+									.digest("hex")
+							: undefined);
+					const sourceDigest = digest === undefined ? undefined : digest.startsWith("sha256:") ? digest : `sha256:${digest}`;
+					return {
+						...(fromItemId === undefined ? {} : { fromItemId }),
+						...(throughItemId === undefined ? {} : { throughItemId }),
+						...(sourceDigest === undefined ? {} : { digest: sourceDigest }),
+					};
+				})(),
 			},
 			...(record.tokensBefore === undefined ? {} : { tokensBefore: record.tokensBefore }),
 			...(record.estimatedTokensAfter === undefined ? {} : { estimatedTokensAfter: record.estimatedTokensAfter }),

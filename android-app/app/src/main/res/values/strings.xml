@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Pi-Wm</string>
+
+    <!-- 连接 -->
+    <string name="connection_title">连接到 Pi-Wm</string>
+    <string name="connection_empty">还没有连接</string>
+    <string name="connection_empty_subtitle">扫描桌面端二维码或手动添加连接</string>
+    <string name="scan_qr_code">扫描二维码</string>
+    <string name="add_manual">手动添加</string>
+    <string name="connection_name">名称</string>
+    <string name="connection_url">WebSocket URL</string>
+    <string name="connection_token">访问令牌</string>
+    <string name="add">添加</string>
+    <string name="cancel">取消</string>
+    <string name="delete">删除</string>
+    <string name="connect">连接</string>
+    <string name="disconnect">断开</string>
+
+    <!-- 状态 -->
+    <string name="status_connected">已连接</string>
+    <string name="status_disconnected">未连接</string>
+    <string name="status_connecting">连接中...</string>
+    <string name="status_reconnecting">重连中...</string>
+    <string name="status_failed">连接失败</string>
+
+    <!-- 聊天 -->
+    <string name="chat_new">新对话</string>
+    <string name="chat_input_hint">输入消息...</string>
+    <string name="send">发送</string>
+    <string name="attach_file">附件</string>
+
+    <!-- 设置 -->
+    <string name="settings">设置</string>
+    <string name="settings_connection">连接</string>
+    <string name="settings_connection_manage">连接管理</string>
+    <string name="settings_connection_manage_subtitle">管理已保存的连接</string>
+    <string name="settings_network_status">网络状态</string>
+    <string name="settings_appearance">外观</string>
+    <string name="settings_theme">主题</string>
+    <string name="settings_theme_system">跟随系统</string>
+    <string name="settings_language">语言</string>
+    <string name="settings_about">关于</string>
+    <string name="settings_version">版本</string>
+    <string name="settings_license">开源许可</string>
+
+    <!-- 标签页 -->
+    <string name="tab_conversations">对话</string>
+    <string name="tab_files">文件</string>
+    <string name="tab_teams">团队</string>
+
+    <!-- 通用 -->
+    <string name="back">返回</string>
+    <string name="more">更多</string>
+    <string name="close">关闭</string>
+    <string name="retry">重试</string>
+    <string name="loading">加载中...</string>
+    <string name="error">错误</string>
+
+    <!-- 权限 -->
+    <string name="permission_camera">需要相机权限以扫描二维码</string>
+    <string name="permission_storage">需要存储权限以上传文件</string>
+</resources>

@@ -321,6 +321,7 @@ export const workbenchMessages = {
 	memoryManual: ["手动整理", "Manual compaction"],
 	memoryThreshold: ["阈值整理", "Threshold compaction"],
 	memoryOverflow: ["溢出恢复", "Overflow recovery"],
+	memoryExplicit: ["明确记忆", "Explicit memory"],
 	editBudget: ["编辑会话限额", "Edit conversation limits"],
 	usageWeek: ["近 7 天", "Last 7 days"],
 	usageWeekAria: ["最近 7 天 Token 用量", "Token usage over the last 7 days"],

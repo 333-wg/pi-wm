@@ -1,8 +1,43 @@
 import type { MemoryRecord } from "@wuming/protocol";
-import { createDurableMemory, searchMemoryRecords, verifyDurableMemory } from "../src/index.js";
+import { admitMemory, createDurableMemory, isMemoryCurrent, searchMemoryRecords, verifyDurableMemory } from "../src/index.js";
 import { describe, expect, it } from "vitest";
 
 describe("durable memory", () => {
+	it("normalizes admitted summaries and blocks credentials", () => {
+		expect(
+			admitMemory({ summary: "  Use SQLite.  ", status: "confirmed", evidenceClass: "explicit_user" })
+		).toEqual({ summary: "Use SQLite.", confidence: 1 });
+		expect(() =>
+			admitMemory({ summary: "api_key=sk-test-1234567890", status: "candidate", evidenceClass: "inferred" })
+		).toThrow(/credential/);
+	});
+
+	it("excludes memories outside their valid and transaction time windows", () => {
+		const memory = createDurableMemory({
+			id: "memory-expiring",
+			sessionId: "session-1",
+			kind: "explicit",
+			reason: "explicit",
+			summary: "Temporary decision",
+			validFrom: 100,
+			validTo: 200,
+			transactionFrom: 100,
+			transactionTo: 300,
+			source: { revision: 1 },
+			createdAt: 100,
+		});
+		expect(isMemoryCurrent(memory, 100)).toBe(true);
+		expect(isMemoryCurrent(memory, 200)).toBe(false);
+		expect(isMemoryCurrent(memory, 300)).toBe(false);
+		expect(
+			searchMemoryRecords(
+				[{ memory, status: "confirmed", retention: "automatic", updatedAt: 100 }],
+				"Temporary decision",
+				5
+			)
+		).toEqual([]);
+	});
+
 	it("binds a compaction summary to its session source citation", () => {
 		const memory = createDurableMemory({
 			id: "memory-1",

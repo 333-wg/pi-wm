@@ -35,7 +35,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Type } from "typebox";
 import { Compile } from "typebox/compile";
 import { OrchestratorError } from "./errors.js";
-import { searchMemoryRecords, verifyDurableMemory } from "./memory.js";
+import { isMemoryCurrent, searchMemoryRecords, verifyDurableMemory } from "./memory.js";
 import { SessionSearchIndex, type SessionSearchOptions } from "./session-search.js";
 import type {
 	ApprovalExecutionMode,
@@ -54,6 +54,7 @@ const checkEvent = Compile(SessionEventSchema);
 const checkUsage = Compile(UsageSchema);
 const checkSnapshot = Compile(SessionSnapshotSchema);
 const checkCommandResult = Compile(CommandResultSchema);
+const LIVE_MEMORY_STATUSES = "('active', 'candidate', 'confirmed')";
 const GoalReviewStateSchema = Type.Object(
 	{
 		successCriteria: Type.String({ minLength: 1, maxLength: 4000 }),
@@ -296,6 +297,19 @@ interface MemoryRecordRow extends MemoryRow {
 	retained: number;
 	updated_at: number;
 	superseded_by: string | null;
+}
+
+export interface WriteMemoryOptions {
+	principalId: string;
+	idempotencyKey: string;
+	sessionId: string;
+	workspaceId: string;
+	memory: MemorySummary;
+	status: Extract<MemoryRecord["status"], "candidate" | "confirmed">;
+	retained?: boolean;
+	supersedes?: string;
+	now: number;
+	expiresAt: number;
 }
 
 export interface ManageMemoryOptions {
@@ -923,9 +937,10 @@ export class SqliteOrchestratorStore implements Disposable {
 			);
 			CREATE INDEX IF NOT EXISTS session_memories_session ON session_memories(session_id, created_at DESC, memory_id DESC);
 			CREATE INDEX IF NOT EXISTS session_memories_operation ON session_memories(operation_id, created_at, memory_id);
+			CREATE INDEX IF NOT EXISTS session_memories_digest ON session_memories(session_id, memory_digest);
 			CREATE TABLE IF NOT EXISTS session_memory_state (
 				memory_id TEXT PRIMARY KEY,
-				status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'forgotten')),
+				status TEXT NOT NULL CHECK (status IN ('active', 'candidate', 'confirmed', 'conflicted', 'superseded', 'forgotten')),
 				retained INTEGER NOT NULL DEFAULT 0 CHECK (retained IN (0, 1)),
 				superseded_by TEXT,
 				updated_at INTEGER NOT NULL,
@@ -983,6 +998,29 @@ export class SqliteOrchestratorStore implements Disposable {
 				FOREIGN KEY (session_id) REFERENCES session_snapshots(session_id) ON DELETE CASCADE
 			);
 		`);
+		const memoryStateSql = (
+			this.#db
+				.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'session_memory_state'")
+				.get() as unknown as { sql: string } | undefined
+		)?.sql;
+		if (memoryStateSql && !memoryStateSql.includes("'candidate'")) {
+			this.#db.exec(`
+				CREATE TABLE session_memory_state_v2 (
+					memory_id TEXT PRIMARY KEY,
+					status TEXT NOT NULL CHECK (status IN ('active', 'candidate', 'confirmed', 'conflicted', 'superseded', 'forgotten')),
+					retained INTEGER NOT NULL DEFAULT 0 CHECK (retained IN (0, 1)),
+					superseded_by TEXT,
+					updated_at INTEGER NOT NULL,
+					FOREIGN KEY (memory_id) REFERENCES session_memories(memory_id) ON DELETE CASCADE,
+					FOREIGN KEY (superseded_by) REFERENCES session_memories(memory_id) ON DELETE SET NULL
+				);
+				INSERT INTO session_memory_state_v2(memory_id, status, retained, superseded_by, updated_at)
+					SELECT memory_id, status, retained, superseded_by, updated_at FROM session_memory_state;
+				DROP TABLE session_memory_state;
+				ALTER TABLE session_memory_state_v2 RENAME TO session_memory_state;
+				CREATE INDEX IF NOT EXISTS session_memory_state_active ON session_memory_state(status, retained, updated_at DESC);
+			`);
+		}
 		this.#db.exec(`
 			INSERT OR IGNORE INTO session_memory_state(memory_id, status, retained, superseded_by, updated_at)
 			SELECT memory_id, 'active', 0, NULL, created_at FROM session_memories;
@@ -1266,12 +1304,52 @@ export class SqliteOrchestratorStore implements Disposable {
 			SELECT m.memory_json, m.memory_digest, s.status, s.retained, s.updated_at, s.superseded_by
 			FROM session_memories m
 			JOIN session_memory_state s ON s.memory_id = m.memory_id
-			WHERE m.session_id = ? ${options.includeInactive ? "" : "AND s.status = 'active'"}
+			WHERE m.session_id = ? ${options.includeInactive ? "" : `AND s.status IN ${LIVE_MEMORY_STATUSES}`}
 			ORDER BY s.retained DESC, m.created_at DESC, m.memory_id DESC LIMIT ?
 		`
 			)
 			.all(sessionId, boundedLimit) as unknown as MemoryRecordRow[];
-		return rows.map((row) => this.#memoryRecordFromRow(row, `Memory record in session ${sessionId}`));
+		return rows
+			.map((row) => this.#memoryRecordFromRow(row, `Memory record in session ${sessionId}`))
+			.filter((record) => options.includeInactive || isMemoryCurrent(record.memory));
+	}
+
+	hasMemoryDigest(sessionId: string, digest: string): boolean {
+		return (
+			(this.#db
+				.prepare("SELECT 1 AS present FROM session_memories WHERE session_id = ? AND memory_digest = ? LIMIT 1")
+				.get(sessionId, digest) as unknown as { present: number } | undefined) !== undefined
+		);
+	}
+
+	listWorkspaceMemoryRecords(
+		workspaceId: string,
+		options: { limit?: number; excludeSessionIds?: readonly string[] } = {}
+	): MemoryRecord[] {
+		const boundedLimit = Math.max(1, Math.min(20, Math.trunc(options.limit ?? 12)));
+		const rows = this.#db
+			.prepare(
+				`
+			SELECT m.memory_json, m.memory_digest, s.status, s.retained, s.updated_at, s.superseded_by
+			FROM session_memories m
+			JOIN session_memory_state s ON s.memory_id = m.memory_id
+			JOIN session_snapshots ss ON ss.session_id = m.session_id
+			WHERE ss.workspace_id = ?
+				AND s.status IN ${LIVE_MEMORY_STATUSES}
+				AND s.retained = 1
+				AND ss.session_id NOT IN (SELECT value FROM json_each(?))
+			ORDER BY
+				CASE s.status WHEN 'confirmed' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,
+				s.updated_at DESC,
+				m.created_at DESC,
+				m.memory_id DESC
+			LIMIT ?
+		`
+			)
+			.all(workspaceId, JSON.stringify(options.excludeSessionIds ?? []), boundedLimit) as unknown as MemoryRecordRow[];
+		return rows
+			.map((row) => this.#memoryRecordFromRow(row, `Retained workspace memory in ${workspaceId}`))
+			.filter((record) => isMemoryCurrent(record.memory));
 	}
 
 	searchMemories(sessionId: string, query: string, limit = 5): MemorySearchMatch[] {
@@ -1281,7 +1359,7 @@ export class SqliteOrchestratorStore implements Disposable {
 			SELECT m.memory_json, m.memory_digest, s.status, s.retained, s.updated_at, s.superseded_by
 			FROM session_memories m
 			JOIN session_memory_state s ON s.memory_id = m.memory_id
-			WHERE m.session_id = ? AND s.status = 'active'
+			WHERE m.session_id = ? AND s.status IN ${LIVE_MEMORY_STATUSES}
 			ORDER BY s.retained DESC, m.created_at DESC, m.memory_id DESC LIMIT 200
 		`
 			)
@@ -1291,6 +1369,51 @@ export class SqliteOrchestratorStore implements Disposable {
 			query,
 			limit
 		);
+	}
+
+	searchWorkspaceMemories(
+		workspaceId: string,
+		query: string,
+		options: { limit?: number; excludeSessionIds?: readonly string[] } = {}
+	): MemorySearchMatch[] {
+		const limit = Math.max(1, Math.min(10, Math.trunc(options.limit ?? 5)));
+		const rows = this.#db
+			.prepare(
+				`
+			SELECT m.memory_json, m.memory_digest, s.status, s.retained, s.updated_at, s.superseded_by
+			FROM session_memories m
+			JOIN session_memory_state s ON s.memory_id = m.memory_id
+			JOIN session_snapshots ss ON ss.session_id = m.session_id
+			WHERE ss.workspace_id = ?
+				AND s.status IN ${LIVE_MEMORY_STATUSES}
+				AND ss.session_id NOT IN (SELECT value FROM json_each(?))
+			ORDER BY s.retained DESC, m.created_at DESC, m.memory_id DESC
+			LIMIT 500
+		`
+			)
+			.all(workspaceId, JSON.stringify(options.excludeSessionIds ?? [])) as unknown as MemoryRecordRow[];
+		return searchMemoryRecords(
+			rows.map((row) => this.#memoryRecordFromRow(row, `Searchable workspace memory in ${workspaceId}`)),
+			query,
+			limit
+		);
+	}
+
+	readWorkspaceMemory(workspaceId: string, memoryId: string): MemoryRecord | undefined {
+		const row = this.#db
+			.prepare(
+				`
+			SELECT m.memory_json, m.memory_digest, s.status, s.retained, s.updated_at, s.superseded_by
+			FROM session_memories m
+			JOIN session_memory_state s ON s.memory_id = m.memory_id
+			JOIN session_snapshots ss ON ss.session_id = m.session_id
+			WHERE ss.workspace_id = ? AND m.memory_id = ? AND s.status IN ${LIVE_MEMORY_STATUSES}
+		`
+			)
+			.get(workspaceId, memoryId) as unknown as MemoryRecordRow | undefined;
+		if (!row) return undefined;
+		const record = this.#memoryRecordFromRow(row, `Workspace memory ${memoryId}`);
+		return isMemoryCurrent(record.memory) ? record : undefined;
 	}
 
 	listOperationMemories(operationId: string, limit = 32): MemorySummary[] {
@@ -1314,6 +1437,156 @@ export class SqliteOrchestratorStore implements Disposable {
 			)
 			.get(operationId, operationId) as unknown as { count: number };
 		return Number(row.count);
+	}
+
+	writeMemory(options: WriteMemoryOptions): Extract<CommandResult, { type: "session.memory.written" }> {
+		this.#db.exec("BEGIN IMMEDIATE");
+		try {
+			const commandHash = trajectoryDigest({
+				sessionId: options.sessionId,
+				workspaceId: options.workspaceId,
+				memory: options.memory,
+				status: options.status,
+				retained: options.retained ?? false,
+				supersedes: options.supersedes ?? null,
+			});
+			const existing = this.#db
+				.prepare(
+					"SELECT command_hash, result_json, expires_at FROM idempotency_results WHERE principal_id = ? AND idempotency_key = ?"
+				)
+				.get(options.principalId, options.idempotencyKey) as unknown as IdempotencyRow | undefined;
+			if (existing && existing.expires_at > options.now) {
+				if (existing.command_hash !== commandHash)
+					throw new OrchestratorError(
+						"idempotency_conflict",
+						`Idempotency key ${options.idempotencyKey} was used for another memory write`
+					);
+				const result = parseChecked<CommandResult>(
+					existing.result_json,
+					checkCommandResult,
+					`Idempotency result ${options.idempotencyKey}`
+				);
+				this.#db.exec("COMMIT");
+				if (result.type !== "session.memory.written")
+					throw new OrchestratorError("corrupt_storage", "Memory write idempotency result has an unexpected type");
+				return result;
+			}
+			if (existing)
+				this.#db
+					.prepare("DELETE FROM idempotency_results WHERE principal_id = ? AND idempotency_key = ?")
+					.run(options.principalId, options.idempotencyKey);
+
+			const session = this.#db
+				.prepare("SELECT workspace_id, archived_at FROM session_snapshots WHERE session_id = ?")
+				.get(options.sessionId) as unknown as { workspace_id: string; archived_at: number | null } | undefined;
+			if (!session) throw new OrchestratorError("not_found", `Session ${options.sessionId} does not exist`);
+			if (session.workspace_id !== options.workspaceId)
+				throw new OrchestratorError("conflict", "Memory writes must stay within the current workspace");
+			if (session.archived_at !== null) throw new OrchestratorError("conflict", "Archived sessions are read-only");
+			if (
+				options.memory.sessionId !== options.sessionId ||
+				!checkMemory.Check(options.memory) ||
+				!verifyDurableMemory(options.memory)
+			)
+				throw new OrchestratorError("conflict", `Memory ${options.memory.id} is invalid`);
+			if (options.status === "confirmed" && options.memory.evidenceClass !== "explicit_user")
+				throw new OrchestratorError("conflict", "Confirmed memory requires explicit user evidence");
+			if (options.memory.scope?.kind === "workspace" && options.memory.scope.id && options.memory.scope.id !== options.workspaceId)
+				throw new OrchestratorError("conflict", "Memory scope does not match the current workspace");
+			if (options.supersedes && options.supersedes === options.memory.id)
+				throw new OrchestratorError("conflict", "A memory cannot supersede itself");
+
+			let previous: MemoryRecord | undefined;
+			if (options.supersedes) {
+				const row = this.#db
+					.prepare(
+						`
+					SELECT m.memory_json, m.memory_digest, s.status, s.retained, s.updated_at, s.superseded_by
+					FROM session_memories m JOIN session_memory_state s ON s.memory_id = m.memory_id
+					WHERE m.session_id = ? AND m.memory_id = ?
+				`
+					)
+					.get(options.sessionId, options.supersedes) as unknown as MemoryRecordRow | undefined;
+				if (!row) throw new OrchestratorError("not_found", `Memory ${options.supersedes} does not exist in this session`);
+				previous = this.#memoryRecordFromRow(row, `Superseded memory ${options.supersedes}`);
+				if (previous.status === "forgotten")
+					throw new OrchestratorError("conflict", "A forgotten memory cannot be superseded");
+			}
+			const retained = options.status === "confirmed" && options.retained === true;
+			if (retained) {
+				const count = this.#db
+					.prepare(
+						`SELECT COUNT(*) AS count FROM session_memory_state s
+						 JOIN session_memories m ON m.memory_id = s.memory_id
+						 WHERE m.session_id = ? AND s.retained = 1 AND s.status IN ('active', 'confirmed')`
+					)
+					.get(options.sessionId) as unknown as { count: number };
+				if (Number(count.count) >= 20) throw new OrchestratorError("conflict", "A session can retain at most 20 memories");
+			}
+			this.#db
+				.prepare(
+					"INSERT INTO session_memories(memory_id, session_id, operation_id, memory_json, memory_digest, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+				)
+				.run(
+					options.memory.id,
+					options.sessionId,
+					options.memory.operationId ?? null,
+					JSON.stringify(options.memory),
+					options.memory.digest,
+					options.memory.createdAt
+				);
+			this.#db
+				.prepare(
+					"INSERT INTO session_memory_state(memory_id, status, retained, superseded_by, updated_at) VALUES (?, ?, ?, NULL, ?)"
+				)
+				.run(options.memory.id, options.status, retained ? 1 : 0, options.now);
+			this.#db
+				.prepare(
+					"INSERT INTO session_memory_lifecycle_events(memory_id, session_id, action, actor_id, related_memory_id, related_memory_key, created_at) VALUES (?, ?, 'created', ?, NULL, NULL, ?)"
+				)
+				.run(options.memory.id, options.sessionId, options.principalId, options.now);
+			if (previous) {
+				this.#db
+					.prepare(
+						"UPDATE session_memory_state SET status = 'superseded', retained = 0, superseded_by = ?, updated_at = ? WHERE memory_id = ?"
+					)
+					.run(options.memory.id, options.now, previous.memory.id);
+				this.#db
+					.prepare(
+						"INSERT INTO session_memory_lifecycle_events(memory_id, session_id, action, actor_id, related_memory_id, related_memory_key, created_at) VALUES (?, ?, 'auto_superseded', ?, ?, ?, ?)"
+					)
+					.run(previous.memory.id, options.sessionId, options.principalId, options.memory.id, options.memory.memoryKey ?? null, options.now);
+			}
+			const record: MemoryRecord = {
+				memory: options.memory,
+				status: options.status,
+				retention: retained ? "retained" : "automatic",
+				updatedAt: options.now,
+			};
+			const result: Extract<CommandResult, { type: "session.memory.written" }> = {
+				type: "session.memory.written",
+				sessionId: options.sessionId,
+				memory: record,
+			};
+			if (!checkCommandResult.Check(result)) throw new OrchestratorError("conflict", "Invalid memory write result");
+			this.#db
+				.prepare(
+					"INSERT INTO idempotency_results(principal_id, idempotency_key, command_hash, result_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)"
+				)
+				.run(
+					options.principalId,
+					options.idempotencyKey,
+					commandHash,
+					JSON.stringify(result),
+					options.now,
+					options.expiresAt
+				);
+			this.#db.exec("COMMIT");
+			return result;
+		} catch (error) {
+			this.#db.exec("ROLLBACK");
+			throw error;
+		}
 	}
 
 	manageMemory(options: ManageMemoryOptions): Extract<CommandResult, { type: "session.memory.managed" }> {
@@ -1372,14 +1645,14 @@ export class SqliteOrchestratorStore implements Disposable {
 							`
 						SELECT COUNT(*) AS count FROM session_memory_state s
 						JOIN session_memories m ON m.memory_id = s.memory_id
-						WHERE m.session_id = ? AND s.retained = 1 AND s.status != 'forgotten'
+						WHERE m.session_id = ? AND s.retained = 1 AND s.status IN ('active', 'confirmed')
 					`
 						)
 						.get(options.sessionId) as unknown as { count: number };
 					if (Number(count.count) >= 20)
 						throw new OrchestratorError("conflict", "A session can retain at most 20 memories");
 				}
-				status = "active";
+				status = current.status === "candidate" ? "confirmed" : "active";
 				retained = true;
 				supersededBy = undefined;
 			} else if (options.action === "release") {
@@ -1389,7 +1662,7 @@ export class SqliteOrchestratorStore implements Disposable {
 						`
 					SELECT m.memory_json, m.memory_digest, s.status, s.retained, s.updated_at, s.superseded_by
 					FROM session_memories m JOIN session_memory_state s ON s.memory_id = m.memory_id
-					WHERE m.session_id = ? AND m.memory_id != ? AND s.status = 'active'
+					WHERE m.session_id = ? AND m.memory_id != ? AND s.status IN ${LIVE_MEMORY_STATUSES}
 					ORDER BY m.created_at DESC, m.memory_id DESC LIMIT 200
 				`
 					)
@@ -1543,6 +1816,33 @@ export class SqliteOrchestratorStore implements Disposable {
 			.prepare("SELECT snapshot_json, revision FROM session_snapshots WHERE session_id = ?")
 			.get(sessionId) as unknown as SessionRow | undefined;
 		return row ? parseChecked<SessionSnapshot>(row.snapshot_json, checkSnapshot, `Snapshot ${sessionId}`) : undefined;
+	}
+
+	/**
+	 * Batch load snapshots for multiple sessions to avoid N+1 queries.
+	 * Returns a Map with sessionId as key and SessionSnapshot as value.
+	 */
+	loadSnapshotsBatch(sessionIds: readonly string[]): Map<string, SessionSnapshot> {
+		const result = new Map<string, SessionSnapshot>();
+		const ids = [...new Set(sessionIds)];
+		// Stay below SQLite's parameter limit, including older bundled versions.
+		const batchSize = 500;
+		for (let i = 0; i < ids.length; i += batchSize) {
+			const batch = ids.slice(i, i + batchSize);
+			const rows = this.#db
+				.prepare(
+					`SELECT session_id, snapshot_json FROM session_snapshots WHERE session_id IN (${batch.map(() => "?").join(",")})`
+				)
+				.all(...batch) as unknown as Array<{ session_id: string; snapshot_json: string }>;
+			for (const row of rows) {
+				// Preserve loadSnapshot's validation: corrupt data is not a missing session.
+				result.set(
+					row.session_id,
+					parseChecked<SessionSnapshot>(row.snapshot_json, checkSnapshot, `Snapshot ${row.session_id}`)
+				);
+			}
+		}
+		return result;
 	}
 
 	loadEvents(sessionId: string, afterRevision = 0): SessionEvent[] {
@@ -2982,6 +3282,10 @@ export class SqliteOrchestratorStore implements Disposable {
 					if (memory.sessionId !== options.sessionId || !checkMemory.Check(memory) || !verifyDurableMemory(memory)) {
 						throw new OrchestratorError("conflict", `Mutation contains invalid memory ${memory.id}`);
 					}
+					const duplicate = this.#db
+						.prepare("SELECT memory_id FROM session_memories WHERE session_id = ? AND memory_digest = ? LIMIT 1")
+						.get(memory.sessionId, memory.digest) as unknown as { memory_id: string } | undefined;
+					if (duplicate) continue;
 					if (memory.operationId) {
 						const operation = this.#db
 							.prepare("SELECT session_id FROM operations WHERE operation_id = ?")
@@ -3015,7 +3319,7 @@ export class SqliteOrchestratorStore implements Disposable {
 							`
 						SELECT m.memory_json, m.memory_digest, s.status, s.retained, s.updated_at, s.superseded_by
 						FROM session_memories m JOIN session_memory_state s ON s.memory_id = m.memory_id
-						WHERE m.session_id = ? AND m.memory_id != ? AND s.status = 'active' AND s.retained = 0
+						WHERE m.session_id = ? AND m.memory_id != ? AND s.status IN ${LIVE_MEMORY_STATUSES} AND s.retained = 0
 					`
 						)
 						.all(memory.sessionId, memory.id) as unknown as MemoryRecordRow[];
@@ -3028,7 +3332,7 @@ export class SqliteOrchestratorStore implements Disposable {
 							continue;
 						this.#db
 							.prepare(
-								"UPDATE session_memory_state SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE memory_id = ? AND status = 'active' AND retained = 0"
+								"UPDATE session_memory_state SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE memory_id = ? AND status IN ('active', 'candidate', 'confirmed') AND retained = 0"
 							)
 							.run(memory.id, memory.createdAt, previous.memory.id);
 						insertLifecycle.run(
@@ -3045,7 +3349,7 @@ export class SqliteOrchestratorStore implements Disposable {
 						this.#appendTrajectoryEvent(memory.operationId, memory.createdAt, {
 							type: "compaction.completed",
 							memoryId: memory.id,
-							reason: memory.reason,
+							reason: memory.reason === "explicit" ? "manual" : memory.reason,
 							memoryDigest: memory.digest,
 							...(memory.tokensBefore === undefined ? {} : { tokensBefore: memory.tokensBefore }),
 							...(memory.estimatedTokensAfter === undefined

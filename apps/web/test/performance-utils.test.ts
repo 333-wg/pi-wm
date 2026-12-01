@@ -1,0 +1,35 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { debounce, throttle } from "../src/lib/performance-utils.js";
+afterEach(() => vi.useRealTimers());
+it("debounces to the latest argument and cancels pending work", async () => {
+	vi.useFakeTimers();
+	const fn = vi.fn();
+	const call = debounce(fn, 300);
+	call("a");
+	call("ab");
+	call("abc");
+	await vi.advanceTimersByTimeAsync(299);
+	expect(fn).not.toHaveBeenCalled();
+	await vi.advanceTimersByTimeAsync(1);
+	expect(fn).toHaveBeenCalledExactlyOnceWith("abc");
+	call("cancelled");
+	call.cancel();
+	await vi.advanceTimersByTimeAsync(300);
+	expect(fn).toHaveBeenCalledOnce();
+});
+it("throttles leading and latest trailing calls, including a zero epoch", async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(0);
+	const fn = vi.fn();
+	const call = throttle(fn, 100);
+	call(1);
+	call(2);
+	call(3);
+	expect(fn).toHaveBeenCalledExactlyOnceWith(1);
+	await vi.advanceTimersByTimeAsync(100);
+	expect(fn.mock.calls).toEqual([[1], [3]]);
+	call(4);
+	call.cancel();
+	await vi.advanceTimersByTimeAsync(100);
+	expect(fn).toHaveBeenCalledTimes(2);
+});

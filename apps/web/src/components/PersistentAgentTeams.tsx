@@ -15,12 +15,16 @@ import {
 	Users,
 	X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentTeam, AgentTeamMember, AgentTeamSummary, Command, ModelMetadata, ModelRef } from "@wuming/protocol";
 import { useLocale } from "../lib/locale";
 import { memberProblem, modelKey, readableTeamMessage, teamObjective } from "../lib/team-studio";
+import { TeamListSkeleton } from "./Skeleton";
 import { TeamStudioCanvas } from "./TeamStudioCanvas";
 import { TeamModelDialog, TeamModelPicker } from "./TeamModelControls";
+import { globalMonitor } from "@wuming/observability";
+import { useDebouncedValue } from "../lib/performance-utils";
+import { startRefreshLoop } from "../lib/refresh-loop";
 import "./agent-teams.css";
 import "./persistent-agent-teams.css";
 import "./team-studio.css";
@@ -48,7 +52,7 @@ export function PersistentAgentTeams({
 }: Props) {
 	const { locale } = useLocale();
 	const en = locale === "en";
-	const label = (zh: string, english: string) => (en ? english : zh);
+	const label = useCallback((zh: string, english: string) => (en ? english : zh), [en]);
 	const [projectTeams, setProjectTeams] = useState<AgentTeamSummary[]>([]);
 	const selectedTeam = useRef<string | undefined>(localStorage.getItem(`wuming.teamId.${workspaceId}`) ?? undefined);
 	const [live, setLive] = useState<AgentTeam | null>();
@@ -59,6 +63,7 @@ export function PersistentAgentTeams({
 	const [speed, setSpeed] = useState(1);
 	const [selectedMember, setSelectedMember] = useState<string>();
 	const [error, setError] = useState("");
+	const [refreshError, setRefreshError] = useState("");
 	const [busy, setBusy] = useState(false);
 	const [selected, setSelected] = useState<string>();
 	const [query, setQuery] = useState("");
@@ -77,39 +82,59 @@ export function PersistentAgentTeams({
 	const generation = useRef(0);
 	const refreshSequence = useRef(0);
 	const refresh = useCallback(async () => {
+		const stopTimer = globalMonitor.startTimer();
 		const epoch = generation.current;
 		const sequence = ++refreshSequence.current;
-		const teams = await listTeams(workspaceId);
-		if (epoch !== generation.current || sequence !== refreshSequence.current) return;
-		const chosen = teams.find((value) => value.id === selectedTeam.current) ?? teams[0];
-		const value = chosen ? await command({ type: "team.get", teamId: chosen.id }) : null;
-		if (epoch !== generation.current || sequence !== refreshSequence.current) return;
-		selectedTeam.current = chosen?.id;
-		if (chosen) localStorage.setItem(`wuming.teamId.${workspaceId}`, chosen.id);
-		setProjectTeams(teams);
-		setLive((current) =>
-			!current || !value || current.id !== value.id || value.revision >= current.revision ? value : current
-		);
+
+		try {
+			const teams = await listTeams(workspaceId);
+			if (epoch !== generation.current || sequence !== refreshSequence.current) return;
+			const chosen = teams.find((value) => value.id === selectedTeam.current) ?? teams[0];
+			const value = chosen ? await command({ type: "team.get", teamId: chosen.id }) : null;
+			if (epoch !== generation.current || sequence !== refreshSequence.current) return;
+			selectedTeam.current = chosen?.id;
+			if (chosen) localStorage.setItem(`wuming.teamId.${workspaceId}`, chosen.id);
+			setRefreshError("");
+			setProjectTeams(teams);
+			setLive((current) =>
+				!current || !value || current.id !== value.id || value.revision >= current.revision ? value : current
+			);
+
+			globalMonitor.trackCustom("PersistentAgentTeams.refresh", stopTimer(), {
+				teamCount: teams.length,
+				hasSelectedTeam: !!chosen,
+			});
+		} catch (error) {
+			globalMonitor.trackCustom("PersistentAgentTeams.refresh", stopTimer(), {
+				success: false,
+				error: String(error),
+			});
+			throw error;
+		}
 	}, [command, listTeams, workspaceId]);
 	useEffect(() => {
 		if (!connected || !available) return;
 		let active = true;
-		let timer: ReturnType<typeof setTimeout>;
-		const poll = async () => {
+		const loop = startRefreshLoop(async () => {
 			try {
 				await refresh();
 			} catch (cause) {
-				if (active) setError(String(cause));
+				if (active) setRefreshError(String(cause));
 			}
-			if (active) timer = setTimeout(() => void poll(), 1000);
+		}, 5000);
+		const handleTeamUpdate = (event: Event) => {
+			const detail = (event as CustomEvent<{ workspaceId?: string }>).detail;
+			// New teams must also invalidate the list. Coalesce pushes during a request.
+			if (detail?.workspaceId === workspaceId) loop.request();
 		};
-		void poll();
+		window.addEventListener("wuming:team:updated", handleTeamUpdate);
 		return () => {
 			active = false;
 			generation.current += 1;
-			clearTimeout(timer);
+			loop.stop();
+			window.removeEventListener("wuming:team:updated", handleTeamUpdate);
 		};
-	}, [available, connected, refresh]);
+	}, [available, connected, refresh, workspaceId]);
 	useEffect(() => {
 		const handleKeyDown = (e: KeyboardEvent) => {
 			if (e.key === "Escape") {
@@ -154,22 +179,30 @@ export function PersistentAgentTeams({
 		const timer = setTimeout(() => setRevision(revision + 1), 720 / speed);
 		return () => clearTimeout(timer);
 	}, [playing, revision, frame?.revision, live?.revision, speed]);
-	const run = async (action: TeamCommand) => {
-		const epoch = ++generation.current;
-		setBusy(true);
-		setError("");
-		try {
-			const value = await command(action);
-			if (epoch !== generation.current) return false;
-			setLive((current) => (!current || !value || value.revision >= current.revision ? value : current));
-			return true;
-		} catch (cause) {
-			setError(cause instanceof Error ? cause.message : String(cause));
-			return false;
-		} finally {
-			setBusy(false);
-		}
-	};
+	const run = useCallback(
+		async (action: TeamCommand) => {
+			const epoch = ++generation.current;
+			setBusy(true);
+			setError("");
+			try {
+				const value = await command(action);
+				if (epoch !== generation.current) return false;
+				setLive((current) => (!current || !value || value.revision >= current.revision ? value : current));
+				return true;
+			} catch (cause) {
+				setError(cause instanceof Error ? cause.message : String(cause));
+				return false;
+			} finally {
+				setBusy(false);
+			}
+		},
+		[command]
+	);
+	const selectTask = useCallback((id: string) => {
+		setSelected(id);
+		setSelectedMember(undefined);
+		setMobilePanel("messages");
+	}, []);
 	const team = revision === undefined ? live : frame;
 	const readOnly =
 		busy || !connected || projectTeams.find((value) => value.id === live?.id)?.archived || revision !== undefined;
@@ -193,76 +226,118 @@ export function PersistentAgentTeams({
 	const task = team?.tasks.find((value) => value.id === selected);
 	const inspectedMember = team?.members.find((value) => value.id === selectedMember);
 	const leader = team?.members.find((value) => value.lead);
-	const pending = team?.status === "running" ? team.members.filter((member) => member.state === "awaiting_model") : [];
-	const memberName = (id?: string) => {
-		const member = team?.members.find((value) => value.id === id);
-		return member
-			? member.lead
-				? label("负责人", "Leader")
-				: member.name
-			: id === "user"
-				? label("你", "You")
-				: id === "scheduler"
-					? label("团队动态", "Team activity")
-					: label("未分配", "Unassigned");
-	};
-	const modelName = (model?: ModelRef) =>
-		models.find((value) => modelKey(value.model) === modelKey(model))?.name ?? model?.id ?? "—";
-	const tasks = (team?.tasks ?? []).filter((value) =>
-		`${value.title} ${value.description} ${memberName(value.owner)}`.toLowerCase().includes(query.toLowerCase())
+
+	// Memoize expensive computations
+	const pending = useMemo(
+		() => (team?.status === "running" ? team.members.filter((member) => member.state === "awaiting_model") : []),
+		[team?.status, team?.members]
 	);
-	const visibleMessages =
-		team?.messages.filter(
-			(value) =>
-				(!messageMember || value.from === messageMember || value.to === messageMember) &&
-				(!importantOnly || value.kind !== "message")
-		) ?? [];
-	const chosenModel = (member: AgentTeamMember) =>
-		choices[member.id] ?? member.pendingModel ?? member.model ?? leader?.pendingModel ?? leader?.model;
-	const assign = (members: AgentTeamMember[]) => {
-		const assignments = members.flatMap((member) => {
-			const model = chosenModel(member);
-			return model ? [{ memberId: member.id, model }] : [];
-		});
-		if (assignments.length !== members.length || !assignments.length) return;
-		void run({ type: "team.models.assign", teamId, expectedVersion: live?.modelPolicy?.version ?? 0, assignments });
-	};
-	const usable = (member: AgentTeamMember) =>
-		models.some((entry) => entry.authenticated && modelKey(entry.model) === modelKey(chosenModel(member)));
-	const assignment = (member: AgentTeamMember) => (
-		<div className="studio-assignment-controls">
-			<TeamModelPicker
-				models={models}
-				value={chosenModel(member)}
-				onChange={(model) => setChoices((current) => ({ ...current, [member.id]: model }))}
-				disabled={!canExecute}
-				label={`${label("成员模型", "Member model")} ${member.name}`}
-			/>
-			<small>{label("确认前不会调用该成员模型", "No member model calls before confirmation")}</small>
-			<button className="teams-primary" disabled={!canExecute || !usable(member)} onClick={() => assign([member])}>
-				{label("确认并启动", "Confirm and start")}
-				<ArrowRight size={13} />
-			</button>
-		</div>
+
+	const memberName = useCallback(
+		(id?: string) => {
+			const member = team?.members.find((value) => value.id === id);
+			return member
+				? member.lead
+					? label("负责人", "Leader")
+					: member.name
+				: id === "user"
+					? label("你", "You")
+					: id === "scheduler"
+						? label("团队动态", "Team activity")
+						: label("未分配", "Unassigned");
+		},
+		[team?.members, label]
 	);
-	const switchTeam = (id: string) => {
-		generation.current++;
-		selectedTeam.current = id;
-		setLive(undefined);
-		setFrame(null);
-		setRevision(undefined);
-		setPlaying(false);
-		setSelectedMember(undefined);
-		setSelected(undefined);
-		setRecipient("lead");
-		setMessage("");
-		setError("");
-		setSettingsOpen(false);
-		setChoices({});
-		setMessageMember("");
-		setQuery("");
-		void refresh().catch((cause) => setError(String(cause)));
-	};
+
+	const modelName = useCallback(
+		(model?: ModelRef) => models.find((value) => modelKey(value.model) === modelKey(model))?.name ?? model?.id ?? "—",
+		[models]
+	);
+
+	// Debounce query for better performance during typing
+	const debouncedQuery = useDebouncedValue(query, 300);
+
+	const tasks = useMemo(
+		() =>
+			(team?.tasks ?? []).filter((value) =>
+				`${value.title} ${value.description} ${memberName(value.owner)}`
+					.toLowerCase()
+					.includes(debouncedQuery.toLowerCase())
+			),
+		[team?.tasks, debouncedQuery, memberName]
+	);
+
+	const visibleMessages = useMemo(
+		() =>
+			team?.messages.filter(
+				(value) =>
+					(!messageMember || value.from === messageMember || value.to === messageMember) &&
+					(!importantOnly || value.kind !== "message")
+			) ?? [],
+		[team?.messages, messageMember, importantOnly]
+	);
+
+	const chosenModel = useCallback(
+		(member: AgentTeamMember) =>
+			choices[member.id] ?? member.pendingModel ?? member.model ?? leader?.pendingModel ?? leader?.model,
+		[choices, leader?.pendingModel, leader?.model]
+	);
+	const assign = useCallback(
+		(members: AgentTeamMember[]) => {
+			const assignments = members.flatMap((member) => {
+				const model = chosenModel(member);
+				return model ? [{ memberId: member.id, model }] : [];
+			});
+			if (assignments.length !== members.length || !assignments.length) return;
+			void run({ type: "team.models.assign", teamId, expectedVersion: live?.modelPolicy?.version ?? 0, assignments });
+		},
+		[chosenModel, teamId, live?.modelPolicy?.version, run]
+	);
+	const usable = useCallback(
+		(member: AgentTeamMember) =>
+			models.some((entry) => entry.authenticated && modelKey(entry.model) === modelKey(chosenModel(member))),
+		[models, chosenModel]
+	);
+	const assignment = useCallback(
+		(member: AgentTeamMember) => (
+			<div className="studio-assignment-controls">
+				<TeamModelPicker
+					models={models}
+					value={chosenModel(member)}
+					onChange={(model) => setChoices((current) => ({ ...current, [member.id]: model }))}
+					disabled={!canExecute}
+					label={`${label("成员模型", "Member model")} ${member.name}`}
+				/>
+				<small>{label("确认前不会调用该成员模型", "No member model calls before confirmation")}</small>
+				<button className="teams-primary" disabled={!canExecute || !usable(member)} onClick={() => assign([member])}>
+					{label("确认并启动", "Confirm and start")}
+					<ArrowRight size={13} />
+				</button>
+			</div>
+		),
+		[models, chosenModel, canExecute, label, usable, assign]
+	);
+	const switchTeam = useCallback(
+		(id: string) => {
+			generation.current++;
+			selectedTeam.current = id;
+			setLive(undefined);
+			setFrame(null);
+			setRevision(undefined);
+			setPlaying(false);
+			setSelectedMember(undefined);
+			setSelected(undefined);
+			setRecipient("lead");
+			setMessage("");
+			setError("");
+			setSettingsOpen(false);
+			setChoices({});
+			setMessageMember("");
+			setQuery("");
+			void refresh().catch((cause) => setRefreshError(String(cause)));
+		},
+		[refresh]
+	);
 	return (
 		<section
 			ref={section}
@@ -319,15 +394,17 @@ export function PersistentAgentTeams({
 					)}
 				</div>
 			</header>
-			{error && (
+			{(error || refreshError) && (
 				<div className="persistent-team-error" role="alert">
-					{error}
+					{error || refreshError}
 				</div>
 			)}
 			{!available ? (
 				<div className="teams-empty">{label("当前网关未启用团队协作", "Agent Teams is unavailable")}</div>
 			) : live === undefined ? (
-				<div className="teams-empty">{label("加载团队…", "Loading team…")}</div>
+				<div role="status" aria-label={label("加载团队…", "Loading team…")}>
+					<TeamListSkeleton count={3} />
+				</div>
 			) : !team ? (
 				<div className="teams-empty">
 					<Users size={32} />
@@ -529,13 +606,9 @@ export function PersistentAgentTeams({
 								<TeamStudioCanvas
 									key={team.id}
 									team={team}
-									query={query}
+									query={debouncedQuery}
 									selected={selected}
-									onSelect={(id) => {
-										setSelected(id);
-										setSelectedMember(undefined);
-										setMobilePanel("messages");
-									}}
+									onSelect={selectTask}
 									renderAssignment={assignment}
 								/>
 							) : (

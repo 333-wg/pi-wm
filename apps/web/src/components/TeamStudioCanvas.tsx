@@ -1,10 +1,10 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, Circle, CircleAlert, Focus, Maximize, Minus, Plus } from "lucide-react";
 import type { AgentTeam, AgentTeamMember, AgentTeamTask } from "@wuming/protocol";
 import { layoutStudioTasks } from "../lib/team-studio";
 import { useLocale } from "../lib/locale";
 
-export function TeamStudioCanvas({
+export const TeamStudioCanvas = memo(function TeamStudioCanvas({
 	team,
 	query,
 	selected,
@@ -342,4 +342,4 @@ export function TeamStudioCanvas({
 			</footer>
 		</div>
 	);
-}
+});

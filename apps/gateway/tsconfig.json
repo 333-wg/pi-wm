@@ -14,7 +14,8 @@
 		{ "path": "../../packages/protocol" },
 		{ "path": "../../packages/orchestrator" },
 		{ "path": "../../packages/pi-adapter" },
-		{ "path": "../../packages/sandbox" }
+		{ "path": "../../packages/sandbox" },
+		{ "path": "../../packages/observability" }
 	],
 	"include": ["src/**/*.ts"]
 }

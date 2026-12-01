@@ -2,7 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { Eraser, Play, RotateCcw, Square, Unplug, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { useLocale } from "./lib/locale.js";
 import { terminalTheme } from "./lib/terminal-theme.js";
 import { TerminalSession, type TerminalState } from "./lib/terminal-session.js";
@@ -25,6 +25,10 @@ function preferredShell(): string {
 	}
 }
 
+interface TerminalViewHandle {
+	close: () => void;
+}
+
 export function TerminalWorkbench({
 	token,
 	workspaceId,
@@ -39,6 +43,7 @@ export function TerminalWorkbench({
 	const { locale } = useLocale();
 	const label = (zh: string, en: string) => (locale === "en" ? en : zh);
 	const panel = useRef<HTMLElement>(null);
+	const terminals = useRef(new Map<string, TerminalViewHandle>());
 	const drag = useRef<{ x: number; width: number } | null>(null);
 	const [width, setWidth] = useState(0);
 	const resize = (value: number) => {
@@ -110,9 +115,13 @@ export function TerminalWorkbench({
 				<button
 					className="icon-button"
 					type="button"
-					title={label("收起终端面板（保留运行）", "Hide terminal panel (keep running)")}
-					aria-label={label("收起终端面板", "Hide terminal panel")}
-					onClick={onClose}
+					title={label("关闭终端面板并退出所有终端", "Close panel and exit all terminals")}
+					aria-label={label("关闭终端面板", "Close terminal panel")}
+					onClick={() => {
+						// Keep views mounted until close acknowledgements arrive, including after reconnecting.
+						for (const terminal of terminals.current.values()) terminal.close();
+						onClose();
+					}}
 				>
 					<X size={16} />
 				</button>
@@ -121,6 +130,10 @@ export function TerminalWorkbench({
 			{workspaces.map((workspace) => (
 				<TerminalView
 					key={workspace}
+					ref={(handle) => {
+						if (handle) terminals.current.set(workspace, handle);
+						else terminals.current.delete(workspace);
+					}}
 					token={token}
 					workspaceId={workspace}
 					active={active && workspaceId === workspace}
@@ -131,16 +144,19 @@ export function TerminalWorkbench({
 }
 
 export function TerminalView({
+	ref,
 	token,
 	workspaceId,
 	active = true,
 }: {
+	ref?: Ref<TerminalViewHandle>;
 	token: string;
 	workspaceId: string;
 	active?: boolean;
 }) {
 	const containerRef = useRef<HTMLDivElement>(null);
 	const sessionRef = useRef<TerminalSession | undefined>(undefined);
+	useImperativeHandle(ref, () => ({ close: () => sessionRef.current?.close() }), []);
 	const termRef = useRef<Terminal | undefined>(undefined);
 	const resizeRef = useRef<(() => void) | undefined>(undefined);
 	const activeRef = useRef(active);
@@ -241,12 +257,7 @@ export function TerminalView({
 		}
 	};
 	const close = (restart: boolean) => {
-		if (
-			!window.confirm(
-				restart ? "重启会结束当前终端及其中运行的命令，是否继续？" : "关闭会结束当前终端及其中运行的命令，是否继续？"
-			)
-		)
-			return;
+		if (restart && !window.confirm("重启会结束当前终端及其中运行的命令，是否继续？")) return;
 		sessionRef.current?.close(restart ? shellId : undefined);
 	};
 	const busy = ["connecting", "reconnecting", "closing"].includes(state.status);
@@ -313,7 +324,7 @@ export function TerminalView({
 						type="button"
 						title="关闭终端"
 						aria-label="关闭终端"
-						disabled={!state.hasProcess || busy}
+						disabled={state.status === "closed" || state.status === "closing"}
 						onClick={() => close(false)}
 					>
 						<X size={16} />

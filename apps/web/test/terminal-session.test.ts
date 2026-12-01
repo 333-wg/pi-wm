@@ -201,6 +201,49 @@ describe("terminal sessions", () => {
 		expect(session.state.status).toBe("closed");
 	});
 
+	it("cancels a connecting terminal without starting a process or retrying", () => {
+		session.connect();
+		const socket = sockets[0]!;
+		hello(socket);
+		const requestId = socket.last().requestId;
+		session.close();
+		socket.message({
+			type: "terminal.shells",
+			requestId,
+			shells: [{ id: "cmd", label: "CMD" }],
+			defaultShellId: "cmd",
+		});
+		vi.advanceTimersByTime(60_000);
+		expect(session.state).toMatchObject({ status: "closed", hasProcess: false });
+		expect(socket.sent.some((message) => message.type === "terminal.create")).toBe(false);
+		expect(sockets).toHaveLength(1);
+	});
+
+	it("closes uncertain creation instead of leaving a hidden process behind", () => {
+		const { terminalId } = create();
+		session.close();
+		const next = sockets[1]!;
+		hello(next);
+		expect(next.last()).toMatchObject({ type: "terminal.close", terminalId });
+		next.message({ type: "terminal.closed", requestId: next.last().requestId, terminalId });
+		vi.advanceTimersByTime(60_000);
+		expect(session.state).toMatchObject({ status: "closed", hasProcess: false });
+		expect(sockets).toHaveLength(2);
+	});
+
+	it("reconnects to close an already disconnected process", () => {
+		const { socket, terminalId } = ready();
+		socket.close(1006);
+		session.close();
+		const next = sockets[1]!;
+		hello(next);
+		expect(next.last()).toMatchObject({ type: "terminal.close", terminalId });
+		next.message({ type: "terminal.closed", requestId: next.last().requestId, terminalId });
+		vi.advanceTimersByTime(60_000);
+		expect(session.state).toMatchObject({ status: "closed", hasProcess: false });
+		expect(sockets).toHaveLength(2);
+	});
+
 	it("bounds connection timeouts and retries, allowing a manual retry", () => {
 		session.connect();
 		vi.advanceTimersByTime(90_000);

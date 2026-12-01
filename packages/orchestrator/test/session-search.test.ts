@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import type { TranscriptItem } from "@wuming/protocol";
-import { SessionOrchestrator, SqliteOrchestratorStore } from "../src/index.js";
+import type { MemorySummary, TranscriptItem } from "@wuming/protocol";
+import { createDurableMemory, SessionOrchestrator, SqliteOrchestratorStore } from "../src/index.js";
 
 async function create(store: SqliteOrchestratorStore, workspaceId = "workspace") {
 	const orchestrator = new SessionOrchestrator(store, {
@@ -49,7 +49,80 @@ function user(id: string, text: string): TranscriptItem {
 	return { id, type: "user", createdAt: 1, content: [{ type: "text", text }] };
 }
 
+function memory(id: string, sessionId: string, summary: string): MemorySummary {
+	return createDurableMemory({
+		id,
+		sessionId,
+		kind: "compaction",
+		reason: "threshold",
+		summary,
+		source: { revision: 1, fromItemId: "source-start", throughItemId: "source-end" },
+		createdAt: 10,
+	});
+}
+
 describe("chat content search", () => {
+	it("searches active memories across sessions while enforcing workspace and exclusion boundaries", async () => {
+		using store = new SqliteOrchestratorStore(":memory:");
+		const first = await create(store, "workspace");
+		const second = await create(store, "workspace");
+		const other = await create(store, "other");
+		const add = (sessionId: string, item: MemorySummary, text: string) => {
+			const snapshot = store.loadSnapshot(sessionId)!;
+			const transcriptItem = user(`memory-source-${item.id}`, text);
+			store.commitMutation({
+				sessionId,
+				expectedRevision: snapshot.revision,
+				snapshot: {
+					...snapshot,
+					revision: snapshot.revision + 1,
+					transcript: [...snapshot.transcript, transcriptItem],
+				},
+				events: [
+					{
+						type: "session.item.upserted",
+						eventId: crypto.randomUUID(),
+						sessionId,
+						timestamp: 1,
+						revision: snapshot.revision + 1,
+						item: transcriptItem,
+					},
+				],
+				memories: [item],
+			});
+		};
+		add(
+			first.sessionId,
+			memory("memory-first", first.sessionId, "Use SQLite for durable workspace state."),
+			"first memory source"
+		);
+		add(
+			second.sessionId,
+			memory("memory-second", second.sessionId, "Prefer a bounded context budget."),
+			"second memory source"
+		);
+		add(
+			other.sessionId,
+			memory("memory-other", other.sessionId, "Use SQLite in another workspace."),
+			"other memory source"
+		);
+		await first.orchestrator.manageMemory({
+			principalId: "test",
+			idempotencyKey: "retain-memory-first",
+			sessionId: first.sessionId,
+			memoryId: "memory-first",
+			action: "promote",
+		});
+
+		expect(store.searchWorkspaceMemories("workspace", "SQLite")).toMatchObject([
+			{ memory: { memory: { id: "memory-first" } } },
+		]);
+		expect(store.listWorkspaceMemoryRecords("workspace").map((record) => record.memory.id)).toEqual(["memory-first"]);
+		expect(store.searchWorkspaceMemories("workspace", "SQLite", { excludeSessionIds: [first.sessionId] })).toEqual([]);
+		expect(store.readWorkspaceMemory("workspace", "memory-first")?.memory.summary).toContain("durable workspace");
+		expect(store.readWorkspaceMemory("workspace", "memory-other")).toBeUndefined();
+	});
+
 	it("excludes team execution contexts before search and list limits are applied", async () => {
 		using store = new SqliteOrchestratorStore(":memory:");
 		const chat = await create(store);

@@ -57,7 +57,7 @@ describe("built-in tool catalog", () => {
 		});
 		const tools = await catalog.list("workspace-1");
 
-		expect(tools).toHaveLength(57);
+		expect(tools).toHaveLength(61);
 		for (const name of [
 			"TeamCreate",
 			"Agent",
@@ -151,6 +151,12 @@ describe("built-in tool catalog", () => {
 			risk: "low",
 		});
 		expect(tools.find((tool) => tool.name === "memory_search")).toMatchObject({
+			category: "agent",
+			status: "ready",
+			backend: "SessionMemory",
+			risk: "low",
+		});
+		expect(tools.find((tool) => tool.name === "memory_write")).toMatchObject({
 			category: "agent",
 			status: "ready",
 			backend: "SessionMemory",

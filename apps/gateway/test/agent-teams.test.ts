@@ -1688,3 +1688,55 @@ describe("persistent Agent Teams", () => {
 		expect(f.sessions.loadSnapshot(member.sessionId)?.session.phase).toBe("idle");
 	});
 });
+
+it("pushes legacy team updates only to authorized workspaces", async () => {
+	const f = await fixture();
+	const workspace = { id: "workspace", name: "Test", status: "ready" as const, createdAt: 1, updatedAt: 1 };
+	const server = new GatewayServer({
+		orchestrator: f.runner,
+		store: f.sessions,
+		teams: f.service,
+		skills: new ManagedSkillCatalog(),
+		workspacePath: () => f.directory,
+		auth: new StaticTokenMapAuth([
+			{ token: "viewer", principal: { id: "viewer", role: "viewer", workspaces: [workspace] } },
+			{ token: "outsider", principal: { id: "outsider", role: "viewer", workspaces: [{ ...workspace, id: "other" }] } },
+		]),
+	});
+	const address = await server.listen();
+	cleanups.push(() => server.close());
+	const connect = async (token: string) => {
+		const ws = new WebSocket(`ws://127.0.0.1:${address.port}/api/ws`, ["wuming.v1", bearerProtocol(token)]);
+		await once(ws, "open");
+		cleanups.push(async () => {
+			ws.terminate();
+		});
+		const messages: ServerMessage[] = [];
+		ws.on("message", (data) => messages.push(JSON.parse(data.toString()) as ServerMessage));
+		const hello = once(ws, "message");
+		ws.send(JSON.stringify({ type: "hello", protocolVersion: 1, clientId: token, capabilities: ["agent.teams"] }));
+		await hello;
+		return { ws, messages };
+	};
+	const viewer = await connect("viewer");
+	const outsider = await connect("outsider");
+	const update = once(viewer.ws, "message");
+	const team = f.service.get(f.lead)!;
+	f.store.change(team.id, (value) => {
+		delete value.workspaceId;
+		value.name = "Legacy team";
+	});
+	const [data] = await update;
+	expect(JSON.parse(String(data))).toMatchObject({
+		type: "team.updated",
+		teamId: team.id,
+		workspaceId: "workspace",
+		revision: team.revision + 1,
+	});
+	// Ping/pong is ordered after any server frames, so this checks absence without a timeout sleep.
+	const pong = once(outsider.ws, "pong");
+	outsider.ws.ping();
+	await pong;
+	expect(outsider.messages.some((message) => message.type === "team.updated")).toBe(false);
+	expect(f.service.list("workspace").some((value) => value.id === team.id)).toBe(true);
+});

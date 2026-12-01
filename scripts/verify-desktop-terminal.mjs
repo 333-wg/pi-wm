@@ -60,7 +60,6 @@ try {
 		await expect(panel.locator(".xterm-rows")).toContainText("CMD-RESTART-OK");
 	}
 	await page.screenshot({ path: join(output, "terminal.png") });
-	page.once("dialog", (dialog) => dialog.accept());
 	await panel.getByRole("button", { name: "关闭终端", exact: true }).click();
 	await expect(panel.getByRole("status")).toHaveText("已关闭");
 	assert.deepEqual(errors, []);

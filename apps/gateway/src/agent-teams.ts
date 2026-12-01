@@ -11,8 +11,16 @@ import {
 	type ModelRef,
 	type ThinkingLevel,
 } from "@wuming/protocol";
+import { PerformanceMonitor } from "@wuming/observability";
 import { AgentTeamStore } from "./agent-team-store.js";
 import { AgentTemplateCatalog, filterAgentTools } from "./agent-templates.js";
+
+// Performance monitor for Agent Teams operations
+const perfMonitor = new PerformanceMonitor({
+	slowApiThreshold: 500,
+	slowQueryThreshold: 200,
+	enabled: process.env.NODE_ENV !== "production" || process.env.ENABLE_PERF_MONITOR === "true",
+});
 
 export interface AgentMemberOptions {
 	templateName?: string;
@@ -58,10 +66,17 @@ export class AgentTeamService {
 	}
 
 	list(workspaceId: string): AgentTeamSummary[] {
-		return this.store
-			.list()
+		const stopTimer = perfMonitor.startTimer();
+
+		const teams = this.store.list();
+
+		// Modern teams already carry workspaceId; only legacy records need a snapshot lookup.
+		const sessionIds = teams.filter((team) => !team.workspaceId).map((team) => team.sessionId);
+		const snapshots = this.runner.store.loadSnapshotsBatch(sessionIds);
+
+		const result = teams
 			.flatMap((team) => {
-				const lead = this.runner.store.loadSnapshot(team.sessionId);
+				const lead = snapshots.get(team.sessionId);
 				if ((team.workspaceId ?? lead?.session.workspaceId) !== workspaceId) return [];
 				return [
 					{
@@ -82,6 +97,14 @@ export class AgentTeamService {
 					b.createdAt - a.createdAt ||
 					a.id.localeCompare(b.id)
 			);
+
+		perfMonitor.trackCustom("AgentTeamService.list", stopTimer(), {
+			workspaceId,
+			teamCount: teams.length,
+			resultCount: result.length,
+		});
+
+		return result;
 	}
 
 	/** Execution transcripts are reachable from Teams, not ordinary chat navigation. */
@@ -100,13 +123,20 @@ export class AgentTeamService {
 		);
 	}
 	get(sessionId: string, revision?: number): AgentTeam | undefined {
+		const stopTimer = perfMonitor.startTimer();
+
 		const team =
 			this.store.get(sessionId) ??
 			this.store.list().find((value) => value.members.some((member) => member.sessionId === sessionId));
 		if (!team) return undefined;
 		if (revision !== undefined) return this.store.history(team.id, revision);
+
+		// Batch load all member snapshots to avoid N+1 queries
+		const memberSessionIds = team.members.map((member) => member.sessionId);
+		const snapshots = this.runner.store.loadSnapshotsBatch(memberSessionIds);
+
 		for (const member of team.members) {
-			const snapshot = this.runner.store.loadSnapshot(member.sessionId);
+			const snapshot = snapshots.get(member.sessionId);
 			member.costUsd = snapshot?.usage.costUsd ?? 0;
 			member.totalTokens = snapshot?.usage.totalTokens ?? 0;
 			if (snapshot) {
@@ -121,6 +151,13 @@ export class AgentTeamService {
 			if (snapshot?.session.phase === "awaiting_approval") member.state = "awaiting_approval";
 			else if (snapshot?.session.phase !== "idle" && snapshot) member.state = "working";
 		}
+
+		perfMonitor.trackCustom("AgentTeamService.get", stopTimer(), {
+			teamId: team.id,
+			memberCount: team.members.length,
+			hasRevision: revision !== undefined,
+		});
+
 		return team;
 	}
 	#actor(sessionId: string): { team: AgentTeam; member: AgentTeamMember } {

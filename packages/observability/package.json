@@ -1,0 +1,39 @@
+{
+	"name": "@wuming/observability",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./react": {
+			"types": "./dist/react-hooks.d.ts",
+			"default": "./dist/react-hooks.js"
+		}
+	},
+	"scripts": {
+		"build": "tsc",
+		"check": "tsc --noEmit",
+		"test": "vitest run"
+	},
+	"dependencies": {},
+	"devDependencies": {
+		"typescript": "5.9.3",
+		"react": "19.2.8",
+		"@types/react": "19.2.14",
+		"react-dom": "19.2.8",
+		"@types/react-dom": "19.2.3"
+	},
+	"peerDependencies": {
+		"react": "^19.2.8"
+	},
+	"peerDependenciesMeta": {
+		"react": {
+			"optional": true
+		}
+	}
+}

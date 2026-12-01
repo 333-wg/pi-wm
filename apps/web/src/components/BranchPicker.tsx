@@ -12,11 +12,13 @@ export function BranchPicker({
 	token,
 	workspaceId,
 	disabled,
+	beforeAction,
 	onBusyChange,
 }: {
 	token: string;
 	workspaceId: string;
 	disabled: boolean;
+	beforeAction?: () => Promise<void>;
 	onBusyChange: (busy: boolean) => void;
 }) {
 	const { locale } = useLocale();
@@ -47,6 +49,7 @@ export function BranchPicker({
 		git.onBusyChange(true);
 		let succeeded = false;
 		try {
+			if (beforeAction) await beforeAction();
 			const result = await workspaceApi.gitAction(token, workspaceId, action);
 			succeeded = true;
 			if (mounted.current) {
@@ -159,7 +162,7 @@ function BranchMenu({
 	const reason = disabled
 		? en
 			? "Stop the active task before changing branches."
-			: "请先停止当前任务，再操作分支。"
+			: "当前操作暂时不可用。"
 		: (details?.blockedReason ??
 			(details && !details.hasCommits
 				? en

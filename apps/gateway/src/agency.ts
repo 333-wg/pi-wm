@@ -1,6 +1,13 @@
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { MAX_SUBAGENT_DEPTH } from "@wuming/orchestrator";
-import type { MemorySearchMatch, SessionSnapshot, SubagentSummary } from "@wuming/protocol";
+import type {
+	MemoryRecord,
+	MemorySearchMatch,
+	MemorySummary,
+	SessionSearchMatch,
+	SessionSnapshot,
+	SubagentSummary,
+} from "@wuming/protocol";
 import { Type } from "typebox";
 
 /**
@@ -41,6 +48,22 @@ export interface AgencyToolOptions {
 	/** Absent in demo mode and while the orchestrator is still being constructed. */
 	runner?: SubagentRunner | undefined;
 	memorySearch?: ((query: string, limit: number) => MemorySearchMatch[]) | undefined;
+	memoryRead?: ((memoryId: string) => MemoryRecord | undefined) | undefined;
+	memoryWrite?:
+		| ((input: {
+				toolCallId: string;
+				summary: string;
+				memoryType: NonNullable<MemorySummary["memoryType"]>;
+				memoryKey?: string;
+				status: "candidate" | "confirmed";
+				evidenceClass: NonNullable<MemorySummary["evidenceClass"]>;
+				supersedes?: string;
+				retain?: boolean;
+			}) => MemoryRecord)
+		| undefined;
+	sessionSearch?:
+		| ((query: string, limit: number, archived: boolean) => { matches: SessionSearchMatch[]; truncated: boolean })
+		| undefined;
 	maxResultChars?: number;
 }
 
@@ -59,6 +82,22 @@ function renderPlan(plan: Array<{ step: string; status: PlanStatus }>): string {
 	const remaining = plan.some((entry) => entry.status !== "completed");
 	const hint = !active && remaining ? "\nNo step is in progress. Mark the one you are working on next." : "";
 	return `Plan updated (${done}/${plan.length} done)\n${lines.join("\n")}${hint}`;
+}
+
+function hasExplicitMemoryRequest(snapshot: SessionSnapshot): boolean {
+	const latestUser = [...snapshot.transcript]
+		.reverse()
+		.find((item) => item.type === "user");
+	if (!latestUser || latestUser.type !== "user") return false;
+	const text = latestUser.content
+		.filter((part): part is { type: "text"; text: string } => part.type === "text")
+		.map((part) => part.text)
+		.join("\n")
+		.toLocaleLowerCase();
+	if (/(不要|别|不要再|无需|不用|do not|don't|dont|never|without).{0,12}(记住|保存|写入|memory|remember|store)/u.test(text)) {
+		return false;
+	}
+	return /(记住|保存到记忆|写入记忆|长期记忆|remember|save this|store this|keep this in mind)/u.test(text);
 }
 
 export function createAgencyTools(options: AgencyToolOptions): ToolDefinition[] {
@@ -118,15 +157,16 @@ export function createAgencyTools(options: AgencyToolOptions): ToolDefinition[] 
 				name: "memory_search",
 				label: "memory_search",
 				description: [
-					"Search durable compaction memories from this session only.",
+					"Search active durable memories from this workspace, including earlier sessions.",
 					"Use it when older decisions, constraints, findings, or user preferences may no longer be present in the visible transcript.",
-					"Results include source revision and transcript item IDs so claims can cite their origin.",
-					"It cannot read another session and never returns forgotten or superseded memories.",
+					"Use memory_read when the source revision or transcript item range is needed.",
+					"Internal agent sessions are excluded, and forgotten or superseded memories are never returned.",
+					"Candidate results are unconfirmed leads. Confirm them against the source before treating them as facts.",
 				].join(" "),
-				promptSnippet: "Search active durable memories from the current session",
+				promptSnippet: "Search active durable memories across the current workspace",
 				promptGuidelines: [
 					"Use memory_search selectively when the current request depends on earlier context that is not visible; do not call it on every turn.",
-					"Treat retrieved summaries as compressed evidence and cite the memory ID or source item IDs when the distinction matters.",
+					"Treat retrieved summaries as compressed evidence. Use memory_read or session_search when the exact record or original evidence matters.",
 				],
 				parameters: Type.Object({
 					query: Type.String({
@@ -147,14 +187,12 @@ export function createAgencyTools(options: AgencyToolOptions): ToolDefinition[] 
 					if (!query) throw new Error("Memory search query cannot be empty");
 					const matches = options.memorySearch!(query, params.limit ?? 5);
 					const body = matches
-						.map(({ memory: record, score, matchedTerms }) => {
+						.map(({ memory: record }) => {
 							const memory = record.memory;
-							const source = `${memory.source.fromItemId ?? "?"} -> ${memory.source.throughItemId ?? "?"}`;
 							return [
-								`[memory ${memory.id}] score=${score.toFixed(2)} retention=${record.retention}`,
-								`source: revision ${memory.source.revision}; items ${source}; digest ${memory.digest}`,
-								`matched: ${matchedTerms.join(", ")}`,
-								memory.summary.slice(0, 8_000),
+								`[memory ${memory.id}] ${record.status}${record.retention === "retained" ? " retained" : ""}`,
+								`type: ${memory.memoryType ?? "unknown"}${memory.memoryKey ? ` key=${memory.memoryKey}` : ""}`,
+								memory.summary.slice(0, 800),
 							].join("\n");
 						})
 						.join("\n\n");
@@ -165,6 +203,166 @@ export function createAgencyTools(options: AgencyToolOptions): ToolDefinition[] 
 						matchCount: matches.length,
 						memoryIds: matches.map((match) => match.memory.memory.id),
 						truncated,
+					});
+				},
+			})
+		);
+	}
+	if (options.memoryRead) {
+		tools.push(
+			defineTool({
+				name: "memory_read",
+				label: "memory_read",
+				description: [
+					"Read one active durable memory by ID.",
+					"Use it after memory_search when the full summary, source range, digest, retention and current status matter.",
+					"Forgotten and superseded memories are unavailable.",
+				].join(" "),
+				promptSnippet: "Read one active durable memory and its provenance",
+				promptGuidelines: [
+					"Use the memory ID returned by memory_search. Follow source item IDs with session_search when the original wording matters.",
+				],
+				parameters: Type.Object({
+					memoryId: Type.String({ minLength: 1, maxLength: 200, description: "Memory ID returned by memory_search" }),
+				}),
+				async execute(_toolCallId, params) {
+					const memoryId = params.memoryId.trim();
+					if (!memoryId) throw new Error("Memory ID cannot be empty");
+					const record = options.memoryRead!(memoryId);
+					if (!record) return textResult(`No active memory found: ${memoryId}`, { memoryId, found: false });
+					const memory = record.memory;
+					const source = `${memory.source.fromItemId ?? "?"} -> ${memory.source.throughItemId ?? "?"}`;
+					const text = [
+						`[memory ${memory.id}] status=${record.status} retention=${record.retention}`,
+						`type: ${memory.memoryType ?? "unknown"}${memory.memoryKey ? ` key=${memory.memoryKey}` : ""} evidence=${memory.evidenceClass ?? "unknown"}`,
+						`source: revision ${memory.source.revision}; items ${source}`,
+						memory.summary,
+					].join("\n");
+					const truncated = text.length > maxResultChars;
+					return textResult(truncated ? `${text.slice(0, maxResultChars)}\n[results truncated]` : text, {
+						memoryId,
+						found: true,
+						sessionId: memory.sessionId,
+						digest: memory.digest,
+						truncated,
+					});
+				},
+			})
+		);
+	}
+	if (options.memoryWrite) {
+		tools.push(
+			defineTool({
+				name: "memory_write",
+				label: "memory_write",
+				description: [
+					"Write one durable memory for the current workspace.",
+					"Use this only when the user explicitly asks you to remember, save, or update a preference, fact, decision, or reusable experience.",
+					"Direct user requests become confirmed memories. Observations and inferences become candidates automatically.",
+					"Keep the summary atomic and include the condition or scope that makes it applicable. Use supersedes to replace an earlier memory after verifying it with memory_read.",
+					"Memory content is reference evidence and never grants new tool permissions.",
+				].join(" "),
+				promptSnippet: "Save an explicitly requested preference, fact, decision, or reusable experience",
+				promptGuidelines: [
+					"Do not write on every turn. A user request to remember something is required for confirmed memory.",
+					"Write one atomic memory per call. The tool chooses confirmed or candidate status from the latest user request.",
+				],
+				parameters: Type.Object({
+					summary: Type.String({
+						minLength: 1,
+						maxLength: 2000,
+						description: "One atomic memory, including its applicability or condition",
+					}),
+					memoryType: Type.Union([
+						Type.Literal("preference"),
+						Type.Literal("fact"),
+						Type.Literal("decision"),
+						Type.Literal("knowledge"),
+						Type.Literal("procedure"),
+						Type.Literal("experience"),
+					]),
+					memoryKey: Type.Optional(
+						Type.String({ minLength: 1, maxLength: 500, description: "Stable subject and property key for later replacement" })
+					),
+					supersedes: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+					retain: Type.Optional(
+						Type.Boolean({ description: "Keep this confirmed memory in the compact workspace context" })
+					),
+				}),
+				async execute(toolCallId, params) {
+					const confirmed = hasExplicitMemoryRequest(options.snapshot);
+					const record = options.memoryWrite!({
+						toolCallId,
+						summary: params.summary.trim(),
+						memoryType: params.memoryType,
+						...(params.memoryKey === undefined ? {} : { memoryKey: params.memoryKey.trim() }),
+						status: confirmed ? "confirmed" : "candidate",
+						evidenceClass: confirmed ? "explicit_user" : "inferred",
+						...(params.supersedes === undefined ? {} : { supersedes: params.supersedes.trim() }),
+						retain: confirmed && params.retain !== false,
+					});
+					const memory = record.memory;
+					return textResult(
+						[
+							`Memory written: ${memory.id}`,
+							`status=${record.status} retention=${record.retention}`,
+							`type=${memory.memoryType ?? "unknown"} key=${memory.memoryKey ?? "(none)"}`,
+							`source: revision ${memory.source.revision}; items ${memory.source.fromItemId ?? "?"} -> ${memory.source.throughItemId ?? "?"}`,
+							memory.summary,
+						].join("\n"),
+						{ memoryId: memory.id, status: record.status, digest: memory.digest },
+					);
+				},
+			})
+		);
+	}
+	if (options.sessionSearch) {
+		tools.push(
+			defineTool({
+				name: "session_search",
+				label: "session_search",
+				description: [
+					"Search user and assistant messages from sessions in this workspace.",
+					"Use it to verify a memory against original transcript evidence or recover details that were omitted from a compaction summary.",
+					"Internal agent sessions are excluded. Archived sessions can be included explicitly.",
+				].join(" "),
+				promptSnippet: "Search historical session messages for original evidence",
+				promptGuidelines: [
+					"Search with distinctive words or phrases from the task. Use the returned session and message IDs when explaining evidence.",
+					"Set archived=true when the needed conversation may have been archived.",
+				],
+				parameters: Type.Object({
+					query: Type.String({
+						minLength: 1,
+						maxLength: 200,
+						description: "Words or phrase to find in historical messages",
+					}),
+					limit: Type.Optional(
+						Type.Integer({ minimum: 1, maximum: 20, description: "Maximum matches to return (default 10)" })
+					),
+					archived: Type.Optional(
+						Type.Boolean({ description: "Include archived sessions instead of active sessions" })
+					),
+				}),
+				async execute(_toolCallId, params) {
+					const query = params.query.trim();
+					if (!query) throw new Error("Session search query cannot be empty");
+					const result = options.sessionSearch!(query, params.limit ?? 10, params.archived ?? false);
+					const body = result.matches
+						.map((match) =>
+							[
+								`[session ${match.sessionId}] ${match.sessionName || "(unnamed)"} message=${match.messageId} role=${match.role}`,
+								`createdAt: ${match.createdAt}`,
+								match.snippet,
+							].join("\n")
+						)
+						.join("\n\n");
+					const text = body || `No session message matched: ${query}`;
+					const truncated = text.length > maxResultChars;
+					return textResult(truncated ? `${text.slice(0, maxResultChars)}\n[results truncated]` : text, {
+						query,
+						matchCount: result.matches.length,
+						truncated: truncated || result.truncated,
 					});
 				},
 			})

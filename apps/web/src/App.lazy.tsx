@@ -28,3 +28,10 @@ export const MediaModelSettings = lazy(() =>
 export const OfficialAccountSettings = lazy(() =>
 	import("./components/OfficialAccountSettings.js").then((module) => ({ default: module.OfficialAccountSettings }))
 );
+
+export const PersistentAgentTeams = lazy(() =>
+	import("./components/PersistentAgentTeams.js").then((module) => ({ default: module.PersistentAgentTeams }))
+);
+export const AgentTeamsWorkbench = lazy(() =>
+	import("./components/AgentTeamsWorkbench.js").then((module) => ({ default: module.AgentTeamsWorkbench }))
+);

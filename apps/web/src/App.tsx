@@ -4,6 +4,7 @@ import clover from "./assets/wuming-clover.png";
 import { findToolSubagent } from "./lib/subagent-navigation.js";
 import { directoryAttachmentName, droppedAttachments, type AttachmentInput } from "./lib/attachment-upload.js";
 import { redactDiagnostic } from "./lib/redact.js";
+import { globalMonitor } from "@wuming/observability";
 import {
 	activeRecovery,
 	activeTurnFailure,
@@ -12,9 +13,15 @@ import {
 	retrySummary,
 	supersededFailure,
 } from "./lib/failure-state.js";
+
+// Initialize performance monitoring
+if (localStorage.getItem("wuming.perfMonitor") === "true") {
+	console.log("🔍 Performance monitoring enabled");
+	console.log("📊 View stats: window.__perfMonitor.export()");
+	console.log("⚠️  View slow ops: window.__perfMonitor.getSlowOperations()");
+	(window as any).__perfMonitor = globalMonitor;
+}
 import { ChildConversationMenu } from "./components/ChildConversations.js";
-import { AgentTeamsWorkbench } from "./components/AgentTeamsWorkbench.js";
-import { PersistentAgentTeams } from "./components/PersistentAgentTeams.js";
 import { CompactionActivity } from "./components/CompactionActivity.js";
 import { GoalActivityCard } from "./components/GoalActivityCard";
 import { McpView } from "./components/McpView.js";
@@ -181,6 +188,8 @@ import type { PaletteEntry } from "./components/CommandPalette.js";
 import { modifierLabel } from "./lib/keyboard.js";
 import { LazyContent } from "./components/LazyContent.js";
 import {
+	PersistentAgentTeams,
+	AgentTeamsWorkbench,
 	TerminalWorkbench,
 	CommandPalette,
 	ShortcutsDialog,
@@ -1392,6 +1401,7 @@ const MEMORY_REASON_LABELS: Record<MemoryRecord["memory"]["reason"], LocaleKey> 
 	manual: "memoryManual",
 	threshold: "memoryThreshold",
 	overflow: "memoryOverflow",
+	explicit: "memoryExplicit",
 };
 
 function failureKindLabel(value: string, t: Translate = createTranslator("zh")): string {
@@ -2421,7 +2431,8 @@ function Composer({
 							key={workspaceId}
 							token={token}
 							workspaceId={workspaceId}
-							disabled={disabled || active || sending}
+							disabled={disabled || sending}
+							{...(active ? { beforeAction: onAbort } : {})}
 							onBusyChange={setBranchBusy}
 						/>
 					)}
@@ -5761,17 +5772,17 @@ export function App() {
 		else processGroups.push({ key: group.key, ...(process ? { process } : {}), groups: [group] });
 	}
 
-	// Message-level actions. Editing and retrying need an idle, writable,
-	// connected session, so they share one gate and one explanation of it.
+		// Message actions remain available while a turn is running. Editing
+		// automatically stops the active turn in the client before submitting.
 	const branchDisabled =
-		client.connection !== "connected" || active || client.snapshot?.session.archivedAt !== undefined;
+			client.connection !== "connected" || client.snapshot?.session.archivedAt !== undefined;
 	const branchTitle =
 		client.snapshot?.session.archivedAt !== undefined
 			? "已归档会话为只读状态"
 			: client.connection !== "connected"
 				? "未连接到网关"
-				: active
-					? "请先停止当前任务，再编辑或重新执行"
+					: active
+						? "发送编辑内容时会先停止当前任务"
 					: "";
 	const runMessageAction = async (itemId: string, action: () => Promise<void>) => {
 		setMessageBusyId(itemId);
@@ -7051,8 +7062,8 @@ export function App() {
 																		run: failureRun,
 																		resumeDesktop: desktopContinuation(client.snapshot?.transcript ?? [], item.id),
 																		busy: messageBusyId === item.id,
-																		disabled: branchDisabled,
-																		disabledTitle: branchTitle,
+																		disabled: branchDisabled || active,
+																		disabledTitle: active ? "请先停止当前任务，再重新执行" : branchTitle,
 																		onRetry: () => retryFailedTurn(item),
 																		onOpenSettings: () => openSettings("models"),
 																		onOpenUsage: () => openSettings("usage"),
@@ -7295,17 +7306,19 @@ export function App() {
 				)}
 				{workbenchView === "teams" &&
 					(selectedWorkspace ? (
-						<PersistentAgentTeams
-							key={selectedWorkspace.id}
-							workspaceId={selectedWorkspace.id}
-							models={client.models}
-							connected={client.connection === "connected"}
-							available={client.capabilities.includes("agent.teams")}
-							listTeams={client.listTeams}
-							command={client.teamCommand}
-							onOpen={openConversation}
-							onChat={() => setWorkbenchView("chat")}
-						/>
+						<LazyContent key={selectedWorkspace.id}>
+							<PersistentAgentTeams
+								key={selectedWorkspace.id}
+								workspaceId={selectedWorkspace.id}
+								models={client.models}
+								connected={client.connection === "connected"}
+								available={client.capabilities.includes("agent.teams")}
+								listTeams={client.listTeams}
+								command={client.teamCommand}
+								onOpen={openConversation}
+								onChat={() => setWorkbenchView("chat")}
+							/>
+						</LazyContent>
 					) : (
 						<section className="teams-workbench" aria-label="Agent Teams">
 							<div className="teams-empty">
@@ -7319,28 +7332,32 @@ export function App() {
 					))}
 				{workbenchView === "subtasks" &&
 					(client.snapshot ? (
-						<AgentTeamsWorkbench
-							key={client.snapshot.session.id}
-							snapshot={client.snapshot}
-							subagents={client.subagents}
-							goals={client.goals}
-							connected={client.connection === "connected"}
-							canCreate={client.canCreateSubagent}
-							canPlan={client.capabilities.includes("goals")}
-							onCreateMember={client.createSubagent}
-							onCreatePlan={client.createGoal}
-							onStartPlan={client.startGoal}
-							onStopPlan={client.cancelGoal}
-							onStopMember={client.cancelSubagent}
-							onOpen={openConversation}
-							onApprove={client.respondApproval}
-							onRefresh={() =>
-								Promise.all([
-									client.refreshSubagents(client.snapshot!.session.id),
-									...(client.capabilities.includes("goals") ? [client.refreshGoals(client.snapshot!.session.id)] : []),
-								])
-							}
-						/>
+						<LazyContent key={client.snapshot.session.id}>
+							<AgentTeamsWorkbench
+								key={client.snapshot.session.id}
+								snapshot={client.snapshot}
+								subagents={client.subagents}
+								goals={client.goals}
+								connected={client.connection === "connected"}
+								canCreate={client.canCreateSubagent}
+								canPlan={client.capabilities.includes("goals")}
+								onCreateMember={client.createSubagent}
+								onCreatePlan={client.createGoal}
+								onStartPlan={client.startGoal}
+								onStopPlan={client.cancelGoal}
+								onStopMember={client.cancelSubagent}
+								onOpen={openConversation}
+								onApprove={client.respondApproval}
+								onRefresh={() =>
+									Promise.all([
+										client.refreshSubagents(client.snapshot!.session.id),
+										...(client.capabilities.includes("goals")
+											? [client.refreshGoals(client.snapshot!.session.id)]
+											: []),
+									])
+								}
+							/>
+						</LazyContent>
 					) : (
 						<section className="teams-workbench">
 							<div className="teams-empty">

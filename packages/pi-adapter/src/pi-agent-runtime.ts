@@ -663,6 +663,7 @@ export class PiAgentRuntime implements AgentRuntime, AsyncDisposable {
 			this.#pendingCompactions.set(input.snapshot.session.id, {
 				reason: "threshold",
 				summary: result.summary,
+				...(result.firstKeptEntryId === undefined ? {} : { firstKeptEntryId: result.firstKeptEntryId }),
 				...(result.tokensBefore === undefined ? {} : { tokensBefore: result.tokensBefore }),
 				...(result.estimatedTokensAfter === undefined ? {} : { estimatedTokensAfter: result.estimatedTokensAfter }),
 				...(result.usage ? { usage: mapUsage(result.usage) } : {}),
@@ -1080,6 +1081,7 @@ export class PiAgentRuntime implements AgentRuntime, AsyncDisposable {
 				compactions.push({
 					reason: event.reason,
 					summary: summary.slice(0, 20_000),
+					...(event.result.firstKeptEntryId === undefined ? {} : { firstKeptEntryId: event.result.firstKeptEntryId }),
 					tokensBefore: event.result.tokensBefore,
 					...(event.result.estimatedTokensAfter === undefined
 						? {}
@@ -1361,6 +1363,7 @@ export class PiAgentRuntime implements AgentRuntime, AsyncDisposable {
 		if (input.signal.aborted) throw input.signal.reason;
 		return {
 			summary: result.summary,
+			...(result.firstKeptEntryId === undefined ? {} : { firstKeptEntryId: result.firstKeptEntryId }),
 			...(result.tokensBefore === undefined ? {} : { tokensBefore: result.tokensBefore }),
 			...(result.estimatedTokensAfter === undefined ? {} : { estimatedTokensAfter: result.estimatedTokensAfter }),
 			...(result.usage ? { usage: mapUsage(result.usage) } : {}),

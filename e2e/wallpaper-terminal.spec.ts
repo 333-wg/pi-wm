@@ -32,7 +32,6 @@ test("wallpaper terminal retains real output through theme changes", async ({ pa
 	await page.setViewportSize({ width: 390, height: 844 });
 	await expect(panel.locator(".xterm-rows")).toContainText("WALLPAPER-READABLE");
 	await page.screenshot({ path: info.outputPath("terminal-mobile.png") });
-	page.once("dialog", (d) => d.accept());
 	await panel.getByRole("button", { name: "关闭终端", exact: true }).click();
 	await expect(panel.getByRole("status")).toHaveText("已关闭");
 });

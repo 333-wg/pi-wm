@@ -17,7 +17,8 @@
 		"lucide-react": "1.34.0",
 		"qrcode": "^1.5.4",
 		"react": "19.2.8",
-		"react-dom": "19.2.8"
+		"react-dom": "19.2.8",
+		"@wuming/observability": "0.1.0"
 	},
 	"devDependencies": {
 		"@tanstack/react-virtual": "^3.14.10",

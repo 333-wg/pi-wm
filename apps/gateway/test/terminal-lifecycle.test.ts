@@ -59,6 +59,15 @@ function attach(sinceSeq: number) {
 }
 
 describe("terminal lifecycle", () => {
+	it("kills an explicitly closed terminal and immediately removes the update blocker", () => {
+		create();
+		expect(manager.activeCount).toBe(1);
+		expect(manager.close(input)).toEqual({ type: "terminal.closed", requestId: "create", terminalId: "terminal" });
+		expect(pty.kill).toHaveBeenCalledOnce();
+		expect(manager.activeCount).toBe(0);
+		expect(() => attach(0)).toThrow(expect.objectContaining({ code: "not_found" }));
+	});
+
 	it("replays only missing events and preserves the process on detach", () => {
 		create();
 		pty.output("first");

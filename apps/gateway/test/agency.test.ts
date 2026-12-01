@@ -211,7 +211,7 @@ describe("update_plan", () => {
 });
 
 describe("memory_search", () => {
-	it("binds retrieval to the current session and returns source citations", async () => {
+	it("returns source citations for workspace memory results", async () => {
 		const calls: Array<{ query: string; limit: number }> = [];
 		const memorySearch = (query: string, limit: number) => {
 			calls.push({ query, limit });
@@ -252,6 +252,63 @@ describe("memory_search", () => {
 			memoryIds: ["memory-1"],
 			truncated: false,
 		});
+	});
+
+	it("reads one active memory by ID", async () => {
+		const memoryRead = (memoryId: string) =>
+			memoryId === "memory-1"
+				? {
+						memory: {
+							id: "memory-1",
+							sessionId: "session-2",
+							kind: "compaction" as const,
+							reason: "threshold" as const,
+							summary: "Use a stable database transaction.",
+							digest: `sha256:${"b".repeat(64)}`,
+							source: { revision: 9, fromItemId: "item-a", throughItemId: "item-b" },
+							createdAt: 100,
+						},
+						status: "active" as const,
+						retention: "automatic" as const,
+						updatedAt: 101,
+					}
+				: undefined;
+		const memory = tool(createAgencyTools({ snapshot: snapshot(), memoryRead }), "memory_read");
+		const result = await invoke(memory, "read-call", { memoryId: " memory-1 " }, signal());
+		expect(text(result)).toContain("session: session-2");
+		expect(text(result)).toContain("Use a stable database transaction.");
+		expect(result.details).toMatchObject({ memoryId: "memory-1", found: true, truncated: false });
+		const missing = await invoke(memory, "read-missing", { memoryId: "missing" }, signal());
+		expect(text(missing)).toContain("No active memory found: missing");
+		expect(missing.details).toMatchObject({ memoryId: "missing", found: false });
+	});
+
+	it("searches original messages with optional archived scope", async () => {
+		const calls: Array<{ query: string; limit: number; archived: boolean }> = [];
+		const sessionSearch = (query: string, limit: number, archived: boolean) => {
+			calls.push({ query, limit, archived });
+			return {
+				truncated: false,
+				matches: [
+					{
+						sessionId: "session-2",
+						sessionName: "Earlier decision",
+						messageId: "message-1",
+						role: "user" as const,
+						createdAt: 100,
+						snippet: "Use SQLite for local persistence.",
+						highlightStart: 4,
+						highlightEnd: 10,
+					},
+				],
+			};
+		};
+		const search = tool(createAgencyTools({ snapshot: snapshot(), sessionSearch }), "session_search");
+		const result = await invoke(search, "session-call", { query: " SQLite ", limit: 2, archived: true }, signal());
+		expect(calls).toEqual([{ query: "SQLite", limit: 2, archived: true }]);
+		expect(text(result)).toContain("[session session-2] Earlier decision message=message-1 role=user");
+		expect(text(result)).toContain("Use SQLite for local persistence.");
+		expect(result.details).toMatchObject({ query: "SQLite", matchCount: 1, truncated: false });
 	});
 });
 

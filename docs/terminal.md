@@ -8,8 +8,10 @@ It is not a textarea-backed command simulator.
 点击“终端”或执行 `/terminal` 会在右侧展开终端面板，不再替换当前对话或清空草稿。
 桌面默认仅占部分宽度；拖动左侧分隔线可左右调节，也可聚焦分隔线后用左右方向键调整，
 双击分隔线恢复默认宽度。窄屏使用右侧抽屉，保留原页面，避免将对话压缩得过窄。
-再次点击“终端”或点击“收起终端面板”只隐藏面板，命令继续运行；终端工具栏里的
-“关闭终端”仍会确认并结束进程。切换工作台页面会收起面板，重新打开后保留原终端。
+点击面板顶部的 × 会退出当前窗口内所有项目的终端并关闭面板；工具栏里的 × 会退出当前终端。
+两个关闭按钮均直接结束进程，无需二次确认；关闭完成后不再计入阻止桌面更新的终端数量。
+重新打开面板会显示“已关闭”，点击“新建终端”可启动新的进程。
+再次点击“终端”或切换工作台页面只收起面板，重新打开后保留原终端。
 终端、浏览器预览和运行详情面板互斥显示，避免挤占对话空间。
 
 The terminal and chat share the gateway URL/subprotocol resolver. Desktop windows
@@ -18,7 +20,7 @@ use the loopback WebSocket address supplied by the desktop bridge, never the
 
 There is one terminal per visited workspace in the current application window.
 Switching workbench views or workspaces hides the renderer without disposing the
-Shell or changing its directory. Closing or restarting requires confirmation.
+Shell or changing its directory. Closing exits immediately; restarting requires confirmation.
 Changing the Shell selection applies to the next new/restarted terminal, not the
 running process. The directory displayed is the initial directory, not a claim
 to track subsequent `cd` commands. Agent command tools remain separate.

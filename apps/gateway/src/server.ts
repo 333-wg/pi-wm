@@ -472,6 +472,12 @@ export class GatewayServer implements AsyncDisposable {
         }
       }
     });
+    // Set up team change listener for WebSocket push notifications
+    if (this.#teams) {
+      this.#teams.store.setChangeListener((team) => {
+        this.#broadcastTeamUpdate(team);
+      });
+    }
   }
 
   async #httpRequest(request: IncomingMessage, response: ServerResponse, phonePrincipal?: GatewayPrincipal): Promise<void> {
@@ -2668,6 +2674,26 @@ export class GatewayServer implements AsyncDisposable {
     }
   }
 
+  #broadcastTeamUpdate(team: import('@wuming/protocol').AgentTeam): void {
+    const workspaceId = team.workspaceId ?? this.#store.loadSnapshot(team.sessionId)?.session.workspaceId;
+    if (!workspaceId) return;
+    const memberStates = team.members.map((member) => ({
+      memberId: member.id,
+      state: member.state,
+    }));
+    for (const connection of this.#connections) {
+      if (!connection.hello) continue;
+      if (!connection.principal.workspaces.some((workspace) => workspace.id === workspaceId)) continue;
+      this.#send(connection, {
+        type: 'team.updated',
+        teamId: team.id,
+        workspaceId,
+        revision: team.revision,
+        memberStates,
+      });
+    }
+  }
+
   #sendStoredEvent(
     connection: ConnectionState,
     stored: StoredSessionEvent,
@@ -2723,6 +2749,7 @@ export class GatewayServer implements AsyncDisposable {
     await this.#phone?.close();
     this.beginShutdown();
     await this.#officialAccounts?.dispose();
+    this.#teams?.store.setChangeListener(undefined);
     this.#unsubscribeStore();
     this.#unsubscribeProgress();
     for (const connection of this.#connections) connection.ws.close(1001, 'Server shutting down');

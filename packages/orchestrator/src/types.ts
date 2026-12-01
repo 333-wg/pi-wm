@@ -211,6 +211,12 @@ export interface RuntimeCompactionResult {
 	usage?: Usage;
 	tokensBefore?: number;
 	estimatedTokensAfter?: number;
+	source?: {
+		fromItemId?: string;
+		throughItemId?: string;
+		digest?: string;
+	};
+	firstKeptEntryId?: string;
 }
 
 export interface RuntimeCompactionRecord extends RuntimeCompactionResult {

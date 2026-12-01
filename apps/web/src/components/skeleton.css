@@ -1,0 +1,202 @@
+/**
+ * Skeleton loading styles
+ */
+
+.skeleton {
+	background: linear-gradient(
+		90deg,
+		rgba(190, 190, 190, 0.2) 25%,
+		rgba(129, 129, 129, 0.24) 37%,
+		rgba(190, 190, 190, 0.2) 63%
+	);
+	background-size: 400% 100%;
+	animation: skeleton-loading 1.4s ease infinite;
+}
+
+@keyframes skeleton-loading {
+	0% {
+		background-position: 100% 50%;
+	}
+	100% {
+		background-position: 0% 50%;
+	}
+}
+
+/* Dark mode support */
+@media (prefers-color-scheme: dark) {
+	.skeleton {
+		background: linear-gradient(
+			90deg,
+			rgba(255, 255, 255, 0.05) 25%,
+			rgba(255, 255, 255, 0.1) 37%,
+			rgba(255, 255, 255, 0.05) 63%
+		);
+	}
+}
+
+/* Team list skeleton */
+.team-list-skeleton {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	padding: 16px;
+}
+
+.skeleton-team-item {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	padding: 12px;
+	border-radius: 8px;
+	background: var(--surface, #f5f5f5);
+}
+
+.skeleton-team-content {
+	flex: 1;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+/* Message list skeleton */
+.message-list-skeleton {
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+	padding: 16px;
+}
+
+.skeleton-message-item {
+	padding: 12px;
+	border-radius: 8px;
+	background: var(--surface, #f5f5f5);
+}
+
+.skeleton-message-header {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 8px;
+}
+
+.skeleton-message-content {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+/* Task list skeleton */
+.task-list-skeleton {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	padding: 16px;
+}
+
+.skeleton-task-item {
+	padding: 16px;
+	border-radius: 6px;
+	background: var(--surface, #f5f5f5);
+}
+
+.skeleton-task-meta {
+	display: flex;
+	gap: 12px;
+	margin-top: 8px;
+}
+
+/* Team details skeleton */
+.team-details-skeleton {
+	display: flex;
+	flex-direction: column;
+	gap: 24px;
+	padding: 24px;
+	height: 100%;
+}
+
+.skeleton-team-header {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+}
+
+.skeleton-team-actions {
+	display: flex;
+	gap: 12px;
+}
+
+.skeleton-team-members {
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+}
+
+.skeleton-members-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+	gap: 16px;
+}
+
+.skeleton-member-card {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 8px;
+	padding: 16px;
+	border-radius: 8px;
+	background: var(--surface, #f5f5f5);
+}
+
+.skeleton-team-content {
+	flex: 1;
+	border-radius: 8px;
+	overflow: hidden;
+}
+
+/* Canvas skeleton */
+.canvas-skeleton {
+	position: relative;
+	width: 100%;
+	height: 100%;
+	min-height: 400px;
+}
+
+.skeleton-canvas-node {
+	position: absolute;
+}
+
+/* Pulse skeleton */
+.skeleton-pulse {
+	animation: skeleton-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes skeleton-pulse {
+	0%,
+	100% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0.5;
+	}
+}
+
+/* Responsive */
+@media (max-width: 768px) {
+	.skeleton-members-grid {
+		grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+	}
+
+	.skeleton-team-header {
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 12px;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.skeleton,
+	.skeleton::after,
+	.skeleton-pulse {
+		animation: none;
+	}
+}

@@ -145,6 +145,29 @@ the first future slot instead of replaying an unbounded backlog. Archived parent
 sessions retain their plans but do not trigger until restored. Run history links
 to the child conversation for approvals and tool-level inspection. Configure the
 single-node scan cadence with `WUMING_AUTOMATION_POLL_MS` (default 30000ms).
+The optional memory admission worker is disabled by default. Set
+`WUMING_MEMORY_AUTO_ADMISSION=true` to mine conservative candidate memories
+from completed, idle user sessions. Candidates remain unretained until a later
+review or explicit user confirmation. The worker scans at
+`WUMING_MEMORY_ADMISSION_POLL_MS` (default 60000ms) and uses deterministic
+source-based IDs so retries do not create duplicate candidates. Admission is
+split into an extractor, proposal validation, value scoring, and an idempotent
+write step. The default extractor is deterministic and local. A model provider
+can replace it with `createStructuredMemoryAdmissionExtractor` and use the
+exported `MemoryAdmissionStructuredOutputSchema`, but model
+output still has to reference user messages from the bounded session snapshot,
+pass sensitive-data and instruction-injection checks, and clear the long-term
+value threshold. All automatic results remain `candidate` memories with
+`retained=false`, so model output cannot silently become a standing instruction
+or enter the resident L0 context. When automatic admission is enabled and a
+model is configured, the gateway first applies the local prefilter, then sends
+only the bounded candidate window to the admission model. Configure
+`WUMING_MEMORY_MODEL_PROVIDER` and `WUMING_MEMORY_MODEL_ID` to use a dedicated
+model. If omitted, the normal chat model is used. A timeout, provider error, or
+malformed response falls back to the local extractor and does not block chat
+execution. Admission-only requests default to a 30-second timeout and 600 output
+tokens. Tune them with `WUMING_MEMORY_ADMISSION_MODEL_TIMEOUT_MS` and
+`WUMING_MEMORY_ADMISSION_MAX_OUTPUT_TOKENS`.
 Provider failures marked retryable use bounded retries (`WUMING_MAX_RETRIES` and
 `WUMING_RETRY_BASE_DELAY_MS`). Defaults are five retries after the initial attempt,
 with exponential delays of 1, 2, 4, 8 and 16 seconds. Authentication failures,

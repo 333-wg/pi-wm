@@ -776,14 +776,52 @@ export const MemorySummarySchema = StrictObject({
 	id: Id,
 	sessionId: Id,
 	operationId: Type.Optional(Id),
-	kind: Type.Literal("compaction"),
-	reason: Type.Union([Type.Literal("manual"), Type.Literal("threshold"), Type.Literal("overflow")]),
+	kind: Type.Union([Type.Literal("compaction"), Type.Literal("explicit"), Type.Literal("candidate")]),
+	memoryType: Type.Optional(
+		Type.Union([
+			Type.Literal("preference"),
+			Type.Literal("fact"),
+			Type.Literal("decision"),
+			Type.Literal("knowledge"),
+			Type.Literal("procedure"),
+			Type.Literal("experience"),
+		])
+	),
+	memoryKey: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
+	scope: Type.Optional(
+		StrictObject({
+			kind: Type.Union([
+				Type.Literal("session"),
+				Type.Literal("workspace"),
+				Type.Literal("user"),
+				Type.Literal("project"),
+				Type.Literal("team"),
+			]),
+			id: Type.Optional(Id),
+		})
+	),
+	confidence: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
+	evidenceClass: Type.Optional(
+		Type.Union([
+			Type.Literal("explicit_user"),
+			Type.Literal("observed"),
+			Type.Literal("inferred"),
+			Type.Literal("derived"),
+		])
+	),
+	validFrom: Type.Optional(Timestamp),
+	validTo: Type.Optional(Timestamp),
+	transactionFrom: Type.Optional(Timestamp),
+	transactionTo: Type.Optional(Timestamp),
+	supersedes: Type.Optional(Id),
+	reason: Type.Union([Type.Literal("manual"), Type.Literal("threshold"), Type.Literal("overflow"), Type.Literal("explicit")]),
 	summary: Type.String({ minLength: 1, maxLength: 20_000 }),
 	digest: Sha256DigestSchema,
 	source: StrictObject({
 		revision: Revision,
 		fromItemId: Type.Optional(Id),
 		throughItemId: Type.Optional(Id),
+		digest: Type.Optional(Sha256DigestSchema),
 	}),
 	tokensBefore: Type.Optional(Type.Integer({ minimum: 0 })),
 	estimatedTokensAfter: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -794,6 +832,9 @@ export type MemorySummary = Static<typeof MemorySummarySchema>;
 
 export const MemoryStatusSchema = Type.Union([
 	Type.Literal("active"),
+	Type.Literal("candidate"),
+	Type.Literal("confirmed"),
+	Type.Literal("conflicted"),
 	Type.Literal("superseded"),
 	Type.Literal("forgotten"),
 ]);
@@ -2186,6 +2227,11 @@ export const CommandResultSchema = Type.Union([
 		retention: MemoryRetentionSchema,
 	}),
 	StrictObject({
+		type: Type.Literal("session.memory.written"),
+		sessionId: Id,
+		memory: MemoryRecordSchema,
+	}),
+	StrictObject({
 		type: Type.Literal("evaluation.dataset.list"),
 		workspaceId: Id,
 		datasets: Type.Array(EvaluationDatasetSchema, { maxItems: 100 }),
@@ -2509,6 +2555,26 @@ export const ServerMessageSchema = Type.Union([
 		sessionId: Id,
 		workspaceId: Id,
 		kind: Type.Union([Type.Literal("completed"), Type.Literal("failed"), Type.Literal("approval")]),
+	}),
+	StrictObject({
+		type: Type.Literal("team.updated"),
+		teamId: Id,
+		workspaceId: Id,
+		revision: Revision,
+		memberStates: Type.Optional(
+			Type.Array(
+				StrictObject({
+					memberId: Id,
+					state: Type.Union([
+						Type.Literal("idle"),
+						Type.Literal("working"),
+						Type.Literal("awaiting_approval"),
+						Type.Literal("awaiting_model"),
+						Type.Literal("stopped"),
+					]),
+				})
+			)
+		),
 	}),
 	StrictObject({
 		type: Type.Literal("hello"),

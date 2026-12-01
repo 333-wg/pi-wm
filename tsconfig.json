@@ -20,6 +20,7 @@
 		{ "path": "./packages/evaluation" },
 		{ "path": "./packages/protocol" },
 		{ "path": "./packages/domain" },
+		{ "path": "./packages/observability" },
 		{ "path": "./packages/orchestrator" },
 		{ "path": "./packages/pi-adapter" },
 		{ "path": "./packages/sandbox" },

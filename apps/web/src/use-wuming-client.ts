@@ -1,6 +1,6 @@
-import { waitForStopConnection } from "./lib/stop-request.js";
 import { RefreshRequests, startVisiblePolling } from "./lib/visible-polling.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { waitForStopConnection } from "./lib/stop-request.js";
 import { mergeUsageRequests, sessionUsageRequests } from "@wuming/protocol";
 import type {
 	BackgroundTask,
@@ -263,6 +263,8 @@ export function useWumingClient() {
 	);
 	const refreshRequests = useMemo(() => new RefreshRequests(), [token]);
 	const snapshotRef = useRef<SessionSnapshot | undefined>(undefined);
+	const syncingSessionRef = useRef<string | undefined>(undefined);
+	const stopInFlightRef = useRef<Promise<SessionSnapshot | undefined> | undefined>(undefined);
 	const restoringSession = useRef(false);
 	const goalMutationVersion = useRef(0);
 	const backgroundVersion = useRef(0);
@@ -582,6 +584,39 @@ export function useWumingClient() {
 		snapshotRef.current = state.snapshot;
 	}, [state.snapshot]);
 
+	// Keep the imperative snapshot used by commands in lockstep with React
+	// state. Commands can be issued in the same event loop turn as a websocket
+	// event, before the state synchronization effect above runs.
+	const commitSnapshot = useCallback((next: SessionSnapshot) => {
+		const current = snapshotRef.current;
+		if (current && current.session.id === next.session.id && current.revision > next.revision) return false;
+		snapshotRef.current = next;
+		setState((value) => {
+			if (value.snapshot && value.snapshot.session.id === next.session.id && value.snapshot.revision > next.revision)
+				return value;
+			return {
+				...value,
+				snapshot: next,
+				sessions: value.sessions.map((session) =>
+					session.id === next.session.id ? next.session : session
+				),
+				sessionLists: Object.fromEntries(
+					Object.entries(value.sessionLists).map(([workspaceId, list]) => [
+						workspaceId,
+						{
+							...list,
+							sessions: list.sessions.map((session) =>
+								session.id === next.session.id ? next.session : session
+							),
+						},
+					])
+				),
+				...(next.session.phase === "idle" ? { liveAssistants: {}, liveTools: {}, liveRetry: undefined } : {}),
+			};
+		});
+		return true;
+	}, []);
+
 	const setToken = useCallback((value: string) => {
 		localStorage.removeItem("wuming.cursor");
 		cursorRef.current = undefined;
@@ -598,12 +633,14 @@ export function useWumingClient() {
 				archived: options.archived ?? false,
 			};
 			sessionListRef.current[workspaceId] = normalized;
-			const result = await requestRef.current?.({
-				type: "session.list",
-				workspaceId,
-				...normalized,
-				limit: 200,
-			});
+			const result = await refreshRequests.run(`sessions:${workspaceId}:${JSON.stringify(normalized)}`, () =>
+				requestRef.current?.({
+					type: "session.list",
+					workspaceId,
+					...normalized,
+					limit: 200,
+				}) ?? Promise.resolve(undefined)
+			);
 			if (result?.type === "session.list")
 				setState((current) =>
 					revision === sessionListRevision.current[workspaceId]
@@ -619,7 +656,7 @@ export function useWumingClient() {
 				);
 			return result?.type === "session.list" ? result.sessions : [];
 		},
-		[]
+		[refreshRequests]
 	);
 
 	const getUsageOverview = useCallback(
@@ -645,20 +682,24 @@ export function useWumingClient() {
 	const queueRefreshVersion = useRef(0);
 	const refreshFollowUpQueue = useCallback(async (sessionId: string) => {
 		const version = ++queueRefreshVersion.current;
-		const result = await requestRef.current?.({ type: "turn.queue.list", sessionId });
+		const result = await refreshRequests.run(`queue:${sessionId}`, () =>
+			requestRef.current?.({ type: "turn.queue.list", sessionId }) ?? Promise.resolve(undefined)
+		);
 		if (
 			result?.type === "turn.queue.list" &&
 			snapshotRef.current?.session.id === sessionId &&
 			version === queueRefreshVersion.current
 		)
 			setState((current) => ({ ...current, followUpQueue: { sessionId, entries: result.entries } }));
-	}, []);
+	}, [refreshRequests]);
 	const runsRefreshVersion = useRef(0);
 	const refreshRuns = useCallback(
 		async (sessionId: string) => {
 			const version = ++runsRefreshVersion.current;
 			await refreshFollowUpQueue(sessionId);
-			const result = await requestRef.current?.({ type: "session.run.list", sessionId, limit: 20 });
+			const result = await refreshRequests.run(`runs:${sessionId}`, () =>
+				requestRef.current?.({ type: "session.run.list", sessionId, limit: 20 }) ?? Promise.resolve(undefined)
+			);
 			if (
 				result?.type === "session.run.list" &&
 				snapshotRef.current?.session.id === sessionId &&
@@ -668,7 +709,7 @@ export function useWumingClient() {
 			}
 			return result?.type === "session.run.list" ? result.runs : [];
 		},
-		[refreshFollowUpQueue]
+		[refreshFollowUpQueue, refreshRequests]
 	);
 
 	const refreshMemories = useCallback(async (sessionId: string) => {
@@ -1016,7 +1057,7 @@ export function useWumingClient() {
 								reject(
 									new Error(command.type === "turn.abort" ? "停止请求未收到回应，请重试" : "会话状态刷新超时，请重试")
 								);
-							}, 8_000)
+							}, command.type === "turn.abort" ? 8_000 : 1_200)
 						: undefined;
 				pending.current.set(requestId, {
 					resolve: (result) => {
@@ -1032,24 +1073,18 @@ export function useWumingClient() {
 			});
 		requestRef.current = request;
 		let resyncGeneration = 0;
+		let resyncInFlight = false;
 
 		const resync = async (sessionId: string) => {
+			if (resyncInFlight) return;
+			resyncInFlight = true;
+			syncingSessionRef.current = sessionId;
 			const generation = ++resyncGeneration;
 			try {
 				const result = await request({ type: "session.snapshot.get", sessionId });
 				if (generation !== resyncGeneration || result.type !== "session.snapshot") return;
-				setState((current) => {
-					const snapshot = current.snapshot;
-					if (snapshot?.session.id !== sessionId || snapshot.revision > result.snapshot.revision) return current;
-					snapshotRef.current = result.snapshot;
-					return {
-						...current,
-						snapshot: result.snapshot,
-						liveAssistants: {},
-						liveTools: {},
-						liveRetry: undefined,
-					};
-				});
+				if (snapshotRef.current?.session.id !== sessionId) return;
+				commitSnapshot(result.snapshot);
 				void refreshRuns(sessionId);
 				if (capabilitiesRef.current.includes("session.memory")) void refreshMemories(sessionId);
 			} catch (error) {
@@ -1058,6 +1093,9 @@ export function useWumingClient() {
 					...current,
 					error: error instanceof Error ? error.message : String(error),
 				}));
+			} finally {
+				resyncInFlight = false;
+				if (syncingSessionRef.current === sessionId) syncingSessionRef.current = undefined;
 			}
 		};
 
@@ -1067,6 +1105,18 @@ export function useWumingClient() {
 					const { id, sessionId, workspaceId, kind } = message;
 					void window.wumingDesktop?.notifications?.show({ id, sessionId, workspaceId, kind }).catch(() => undefined);
 				}
+				return;
+			}
+			if (message.type === "team.updated") {
+				// Notify team update listeners with the team ID and revision
+				window.dispatchEvent(new CustomEvent("wuming:team:updated", {
+					detail: {
+						teamId: message.teamId,
+						workspaceId: message.workspaceId,
+						revision: message.revision,
+						memberStates: message.memberStates,
+					},
+				}));
 				return;
 			}
 			if (message.type === "hello") {
@@ -1370,39 +1420,31 @@ export function useWumingClient() {
 			// Recorded turn usage is published by the gateway as a full session snapshot.
 			if (event.type === "session.snapshot") usageCache.invalidate();
 			if (event.type === "session.snapshot") {
-				setState((current) => ({
-					...current,
-					sessions: current.sessions.map((session) =>
-						session.id === event.snapshot.session.id ? event.snapshot.session : session
-					),
-					sessionLists: Object.fromEntries(
-						Object.entries(current.sessionLists).map(([workspaceId, list]) => [
-							workspaceId,
-							{
-								...list,
-								sessions: list.sessions.map((session) =>
-									session.id === event.snapshot.session.id ? event.snapshot.session : session
-								),
-							},
-						])
-					),
-				}));
 				if (event.snapshot.session.phase === "idle") discardAssistantDeltas(event.snapshot.session.id);
 				if (event.snapshot.session.id === snapshotRef.current?.session.id) {
-					setState((current) => {
-						if (current.snapshot && current.snapshot.revision > event.snapshot.revision) return current;
-						snapshotRef.current = event.snapshot;
-						return {
-							...current,
-							snapshot: event.snapshot,
-							...(event.snapshot.session.phase === "idle"
-								? { liveAssistants: {}, liveTools: {}, liveRetry: undefined }
-								: {}),
-						};
-					});
+					commitSnapshot(event.snapshot);
 					void refreshRuns(event.snapshot.session.id).catch(() => undefined);
-					void refreshSessions(event.snapshot.session.workspaceId);
-					void refreshUsageOverview(event.snapshot.session.workspaceId);
+					void refreshSessions(event.snapshot.session.workspaceId).catch(() => undefined);
+					void refreshUsageOverview(event.snapshot.session.workspaceId).catch(() => undefined);
+				}
+				else {
+					setState((current) => ({
+						...current,
+						sessions: current.sessions.map((session) =>
+							session.id === event.snapshot.session.id ? event.snapshot.session : session
+						),
+						sessionLists: Object.fromEntries(
+							Object.entries(current.sessionLists).map(([workspaceId, list]) => [
+								workspaceId,
+								{
+									...list,
+									sessions: list.sessions.map((session) =>
+										session.id === event.snapshot.session.id ? event.snapshot.session : session
+									),
+								},
+							])
+						),
+					}));
 				}
 				return;
 			}
@@ -1485,37 +1527,43 @@ export function useWumingClient() {
 					};
 				}
 				if (event.type === "session.phase.changed") {
+					const next = {
+						...snapshot,
+						revision: event.revision,
+						session: { ...snapshot.session, phase: event.phase },
+					};
+					snapshotRef.current = next;
 					return {
 						...current,
 						...(event.phase === "compaction"
 							? { liveCompaction: { sessionId: event.sessionId, status: "running" as const } }
 							: {}),
-						snapshot: {
-							...snapshot,
-							revision: event.revision,
-							session: { ...snapshot.session, phase: event.phase },
-						},
+						snapshot: next,
 						...(event.phase === "idle" ? { liveAssistants: {}, liveTools: {}, liveRetry: undefined } : {}),
 					};
 				}
 				if (event.type === "approval.requested") {
+					const next = {
+						...snapshot,
+						revision: event.revision,
+						pendingApprovals: [...snapshot.pendingApprovals, event.approval],
+					};
+					snapshotRef.current = next;
 					return {
 						...current,
-						snapshot: {
-							...snapshot,
-							revision: event.revision,
-							pendingApprovals: [...snapshot.pendingApprovals, event.approval],
-						},
+						snapshot: next,
 					};
 				}
 				if (event.type === "approval.settled") {
+					const next = {
+						...snapshot,
+						revision: event.revision,
+						pendingApprovals: snapshot.pendingApprovals.filter((approval) => approval.id !== event.approval.id),
+					};
+					snapshotRef.current = next;
 					return {
 						...current,
-						snapshot: {
-							...snapshot,
-							revision: event.revision,
-							pendingApprovals: snapshot.pendingApprovals.filter((approval) => approval.id !== event.approval.id),
-						},
+						snapshot: next,
 					};
 				}
 				return current;
@@ -1587,6 +1635,7 @@ export function useWumingClient() {
 		return () => {
 			disposed = true;
 			stopConnectionReady.current = false;
+			syncingSessionRef.current = undefined;
 			++navigationRevision.current;
 			usageCache.clear();
 			discardAssistantDeltas();
@@ -1599,6 +1648,7 @@ export function useWumingClient() {
 		};
 	}, [
 		attachSession,
+		commitSnapshot,
 		discardAssistantDeltas,
 		flushAssistantDeltas,
 		reconnectAttempt,
@@ -2243,6 +2293,79 @@ export function useWumingClient() {
 		[loadArtifact]
 	);
 
+	const waitForSessionIdle = useCallback(
+		async (sessionId: string, timeoutMs = 5_000): Promise<SessionSnapshot> => {
+			const deadline = Date.now() + timeoutMs;
+			let lastRevision = snapshotRef.current?.revision ?? -1;
+			while (Date.now() < deadline) {
+				const current = snapshotRef.current;
+				if (!current || current.session.id !== sessionId) throw new Error("会话已切换，请在当前会话中重试");
+				if (current.session.phase === "idle") return current;
+				const request = requestRef.current;
+				if (request) {
+					try {
+						const result = await request({ type: "session.snapshot.get", sessionId });
+						if (result.type === "session.snapshot" && result.snapshot.session.id === sessionId) {
+							if (result.snapshot.revision >= lastRevision) {
+								lastRevision = result.snapshot.revision;
+								commitSnapshot(result.snapshot);
+								if (result.snapshot.session.phase === "idle") return result.snapshot;
+							}
+						}
+					} catch {
+						// A reconnect is transient. Retry with the new request channel.
+					}
+				}
+				await new Promise((resolve) => window.setTimeout(resolve, 80));
+			}
+			throw new Error("停止操作仍在完成，请稍后再发送");
+		},
+		[commitSnapshot]
+	);
+
+	const waitForSessionReady = useCallback(async (sessionId: string, timeoutMs = 5_000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (
+			(restoringSession.current || syncingSessionRef.current === sessionId || !stopConnectionReady.current) &&
+			Date.now() < deadline
+		) {
+			await new Promise((resolve) => window.setTimeout(resolve, 30));
+		}
+		if (restoringSession.current || syncingSessionRef.current === sessionId || !stopConnectionReady.current)
+			throw new Error("会话正在恢复连接，请稍后再发送");
+		if (snapshotRef.current?.session.id !== sessionId) throw new Error("会话已切换，请在当前会话中重试");
+	}, []);
+
+	const requestAbortAndWait = useCallback(
+		async (sessionId: string) => {
+			const existing = stopInFlightRef.current;
+			if (existing) return existing;
+			const task = (async () => {
+				await waitForSessionReady(sessionId);
+				const originalToken = stopContext.current.token;
+				const operationId = stopContext.current.runs.find(
+					(run) => run.sessionId === sessionId && run.status === "running"
+				)?.id;
+				if (!operationId && !stopConnectionReady.current)
+					throw new Error("网关尚未连接，停止请求尚未送达，请重试");
+				const request = await waitForStopConnection(
+					() => (stopConnectionReady.current ? requestRef.current : undefined),
+					() => stopContext.current.token === originalToken && snapshotRef.current?.session.id === sessionId
+				);
+				await request({ type: "turn.abort", sessionId, ...(operationId ? { operationId } : {}) });
+				await waitForSessionIdle(sessionId);
+				return snapshotRef.current;
+			})();
+			stopInFlightRef.current = task;
+			try {
+				return await task;
+			} finally {
+				if (stopInFlightRef.current === task) stopInFlightRef.current = undefined;
+			}
+		},
+		[waitForSessionIdle, waitForSessionReady]
+	);
+
 	const sendPrompt = useCallback(
 		async (
 			text: string,
@@ -2250,7 +2373,11 @@ export function useWumingClient() {
 			queueMode: "steer" | "follow_up" = "follow_up",
 			edit?: { itemId: string; expectedRevision: number }
 		) => {
-			const snapshot = snapshotRef.current;
+			let snapshot = snapshotRef.current;
+			if (!snapshot) throw new Error("未选择会话");
+			await waitForSessionReady(snapshot.session.id);
+			if (stopInFlightRef.current) await stopInFlightRef.current;
+			snapshot = snapshotRef.current;
 			if (!snapshot) throw new Error("未选择会话");
 			if (snapshot.session.archivedAt !== undefined) throw new Error("已归档会话为只读状态");
 			if (state.selectedSkill?.truncated) throw new Error("所选技能内容已截断，无法执行。请先精简技能文件或取消技能。");
@@ -2262,24 +2389,47 @@ export function useWumingClient() {
 			];
 			if (content.length === 0) throw new Error("请输入消息或添加附件");
 			const launchTeam = state.selectedSkill?.id === "team" || /^\/team(?:\s|$)/.test(text.trim());
-			if (edit && snapshot.session.phase !== "idle") throw new Error("请先停止当前任务，再编辑重发");
+			if (edit && snapshot.session.phase !== "idle") {
+				const sessionId = snapshot.session.id;
+				await requestAbortAndWait(sessionId);
+				snapshot = snapshotRef.current;
+				if (!snapshot || snapshot.session.id !== sessionId) throw new Error("会话状态已变化，请重新打开编辑");
+			}
 			if (launchTeam && snapshot.session.phase !== "idle") throw new Error("请先停止当前任务，或在新对话中启动团队");
 			const type =
 				snapshot.session.phase === "idle" ? "turn.prompt" : queueMode === "steer" ? "turn.steer" : "turn.follow_up";
-			await requestRef.current?.({
+			const request = requestRef.current;
+			if (!request || !stopConnectionReady.current) throw new Error("网关正在重连，请稍后再发送");
+			const result = await request({
 				type,
 				sessionId: snapshot.session.id,
 				content,
 				...(edit ? { edit } : {}),
 				...(state.selectedSkill ? { skills: [state.selectedSkill.id] } : {}),
 			});
+			if (result?.type === "turn.accepted" && snapshotRef.current?.session.id === snapshot.session.id) {
+				const current = snapshotRef.current;
+				if (current.revision <= result.revision) {
+					const next = {
+						...current,
+						revision: result.revision,
+						session: {
+							...current.session,
+							phase: result.queue === "active" ? ("turn" as const) : current.session.phase,
+						},
+						queuedSteerCount: current.queuedSteerCount + (result.queue === "steer" ? 1 : 0),
+						queuedFollowUpCount: current.queuedFollowUpCount + (result.queue === "follow_up" ? 1 : 0),
+					};
+					commitSnapshot(next);
+				}
+			}
 			if (launchTeam)
 				setState((current) =>
 					current.selectedSkill === state.selectedSkill ? { ...current, selectedSkill: undefined } : current
 				);
 			await refreshRuns(snapshot.session.id);
 		},
-		[refreshRuns, state.selectedSkill]
+		[commitSnapshot, refreshRuns, requestAbortAndWait, state.selectedSkill, waitForSessionReady]
 	);
 
 	const changeQueuedFollowUp = useCallback(
@@ -2722,36 +2872,9 @@ export function useWumingClient() {
 		const snapshot = snapshotRef.current;
 		if (!snapshot) throw new Error("未选择会话");
 		const sessionId = snapshot.session.id;
-		const originalToken = stopContext.current.token;
-		const operationId = stopContext.current.runs.find((run) => run.sessionId === sessionId && run.status === "running")?.id;
-		// A delayed stop is fenced to the observed run so reconnect cannot stop a
-		// newer task started by another client. Without a run ID, require online.
-		if (!operationId && !stopConnectionReady.current) throw new Error("网关尚未连接，停止请求尚未送达，请重试");
-		const request = await waitForStopConnection(
-			() => (stopConnectionReady.current ? requestRef.current : undefined),
-			() => stopContext.current.token === originalToken && snapshotRef.current?.session.id === sessionId
-		);
-		await request({ type: "turn.abort", sessionId, ...(operationId ? { operationId } : {}) });
-		// The acknowledgement is not the final phase event. Recover even if that
-		// event was lost; do not keep the stop button locked on a successful ACK.
-		void request({ type: "session.snapshot.get", sessionId })
-			.then((result) => {
-				if (result.type !== "session.snapshot" || snapshotRef.current?.session.id !== sessionId) return;
-				setState((current) =>
-					current.snapshot?.session.id === sessionId && current.snapshot.revision <= result.snapshot.revision
-						? {
-								...current,
-								snapshot: result.snapshot,
-								...(result.snapshot.session.phase === "idle"
-									? { liveAssistants: {}, liveTools: {}, liveRetry: undefined }
-									: {}),
-							}
-						: current
-				);
-			})
-			.catch(() => undefined);
-		void refreshRuns(sessionId).catch(() => undefined);
-	}, [refreshRuns]);
+		await requestAbortAndWait(sessionId);
+		await refreshRuns(sessionId);
+	}, [refreshRuns, requestAbortAndWait]);
 
 	const cancelBackgroundTask = useCallback(async (taskId: string) => {
 		const sessionId = snapshotRef.current?.session.id;
