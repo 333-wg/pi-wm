@@ -93,10 +93,16 @@ jobs:
           mac="artifacts/candidate-darwin-x64"
           win="artifacts/candidate-win32-x64"
           (cd "$mac" && sha256sum --check "Pi-Wm-$version-mac-x64.sha256")
-          gh release upload "$tag" --repo "$repository" \
+          existing=$(gh release view "$tag" --repo "$repository" --json assets --jq '.assets[].name')
+          files=()
+          for file in \
             "$win/Pi-Wm-$version-Setup-x64.exe" \
             "$win/Pi-Wm-$version-Setup-x64.exe.blockmap" \
             "$win/latest.yml" \
             "$mac/Pi-Wm-$version-mac-x64.dmg" \
             "$mac/Pi-Wm-$version-mac-x64.zip" \
-            "$mac/Pi-Wm-$version-mac-x64.sha256"
+            "$mac/Pi-Wm-$version-mac-x64.sha256"; do
+            name=$(basename "$file")
+            if ! grep -Fxq "$name" <<<"$existing"; then files+=("$file"); fi
+          done
+          if ((${#files[@]})); then gh release upload "$tag" --repo "$repository" "${files[@]}"; fi
