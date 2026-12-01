@@ -88,7 +88,8 @@ jobs:
           [[ "$repository" == "$GITHUB_REPOSITORY" ]]
           tag="v$version"
           [[ "$(gh release view "$tag" --repo "$repository" --json isDraft --jq .isDraft)" == "true" ]]
-          [[ "$(gh release view "$tag" --repo "$repository" --json targetCommitish --jq .targetCommitish)" == "$GITHUB_SHA" ]]
+          release_tag=$(gh release view "$tag" --repo "$repository" --json tagName --jq .tagName)
+          [[ "$release_tag" == "$tag" ]]
           mac="artifacts/candidate-darwin-x64"
           win="artifacts/candidate-win32-x64"
           (cd "$mac" && sha256sum --check "Pi-Wm-$version-mac-x64.sha256")
