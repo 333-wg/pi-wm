@@ -44,6 +44,20 @@
 	letter-spacing: 0;
 	font-variant-numeric: tabular-nums;
 }
+html[data-wallpaper="true"] .context-popover {
+	background: var(--wallpaper-solid-surface);
+}
+.context-usage-note {
+	display: block;
+	margin: 6px 0;
+	color: var(--text-soft);
+	font-size: 11px;
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+}
+.context-usage-warning {
+	color: var(--amber);
+}
 .context-popover.level-warn {
 	--context-accent: var(--amber);
 }
@@ -115,6 +129,7 @@
 	margin-top: 6px;
 	color: var(--text-soft);
 	font-size: 11px;
+	overflow-wrap: anywhere;
 }
 .context-detail-tokens > span {
 	color: var(--muted);
@@ -192,6 +207,7 @@
 }
 .context-detail-disclosure table {
 	width: 100%;
+	table-layout: fixed;
 	border-collapse: collapse;
 	font-size: 11px;
 }
@@ -205,7 +221,7 @@
 .context-detail-disclosure td {
 	padding: 4px 0;
 	text-align: right;
-	white-space: nowrap;
+	overflow-wrap: anywhere;
 }
 .context-detail-disclosure th {
 	color: var(--muted);

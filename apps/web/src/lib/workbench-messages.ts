@@ -344,6 +344,26 @@ export const workbenchMessages = {
 	awaitingUpdate: ["待更新", "Awaiting update"],
 	compactedEstimate: ["压缩后估算", "Estimated after compaction"],
 	currentOccupancy: ["当前占用", "Current usage"],
+	contextProviderReported: ["服务商上报", "Provider reported"],
+	contextLocalEstimate: ["本地估算", "Local estimate"],
+	contextLocalBasis: ["按实际请求文本估算输入并加上上报输出", "estimated from request text plus reported output"],
+	contextReportMismatchShort: ["服务商上报与请求大小明显不符", "Provider report differs greatly from request size"],
+	contextReportMismatch: [
+		"服务商上报 {count} tokens，与请求文本大小明显不符。当前占用采用本地估算，实际分词及服务端附加内容可能有差异。下方缓存和累计用量保留接口上报值。",
+		"The provider reported {count} tokens, far above the request-text estimate. Occupancy uses a local estimate. Tokenization and server-added content can differ. Cache and cumulative usage below retain provider reports.",
+	],
+	contextWindowHint: [
+		"窗口容量来自模型配置。请求包含系统指令、工具定义、历史消息和已读取内容。",
+		"Window capacity comes from model settings. Requests include system instructions, tool definitions, history and retrieved content.",
+	],
+	contextInputEstimate: [
+		"本次请求输入本地估算约 {count} tokens。",
+		"Local input estimate for this request is about {count} tokens.",
+	],
+	usageCumulativeHint: [
+		"累计用量汇总各次请求的上报值，包含重复发送的历史和缓存读取。",
+		"Cumulative usage sums provider reports across requests, including repeated history and cached input.",
+	],
 	noData: ["暂无数据", "No data"],
 	cacheHitRate: ["缓存命中率", "Cache hit rate"],
 	cacheUnknown: ["未上报 / 未知", "Unreported / unknown"],
@@ -417,8 +437,8 @@ export const workbenchMessages = {
 	compactedPrefix: ["已压缩，", "Compacted, "],
 	contextCompactedBasis: ["按压缩后保留内容估算", "estimated from retained content after compaction"],
 	contextRequestBasis: [
-		"按最近一次模型请求的输入、缓存和输出估算",
-		"estimated from the latest request input, cache and output",
+		"按最近一次请求的服务商上报值统计，包含缓存及输出",
+		"based on the latest provider-reported request usage, including cache and output",
 	],
 	contextOccupancy: [
 		"上下文约占 {percent}%（{tokens} / {window} token，{basis}）",

@@ -4248,6 +4248,7 @@ function BudgetEditor({
 					{formatTokens(snapshot.usage.totalTokens)} <small>· {formatMoney(snapshot.usage.costUsd)}</small>
 				</strong>
 			</div>
+			<p className="context-usage-note">{t("usageCumulativeHint")}</p>
 			{snapshot.costBudgetUsd !== undefined && (
 				<div className="kv">
 					<span>{t("remainingCost")}</span>

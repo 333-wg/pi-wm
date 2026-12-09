@@ -442,6 +442,8 @@ export type UsageToolSummary = Static<typeof UsageToolSummarySchema>;
 
 export const PromptCacheDiagnosticSchema = StrictObject({
 	basis: Type.Literal("provider_payload"),
+	/** Independent estimate of serialized text input, including system instructions and tools. */
+	estimatedInputTokens: Type.Optional(Type.Integer({ minimum: 0 })),
 	change: Type.Union([
 		Type.Literal("first_observation"),
 		Type.Literal("unchanged"),
@@ -501,9 +503,36 @@ export function mergeUsageRequests(
 export const ContextUsageStateSchema = StrictObject({
 	model: ModelRefSchema,
 	tokens: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()]),
-	basis: Type.Union([Type.Literal("request"), Type.Literal("compaction"), Type.Literal("unknown")]),
+	basis: Type.Union([
+		Type.Literal("request"),
+		Type.Literal("estimate"),
+		Type.Literal("compaction"),
+		Type.Literal("unknown"),
+	]),
+	reportedTokens: Type.Optional(Type.Integer({ minimum: 0 })),
 });
 export type ContextUsageState = Static<typeof ContextUsageStateSchema>;
+
+/** Keep provider accounting intact while detecting grossly inconsistent text-context reports. */
+export function requestContextUsage(
+	model: ModelRef,
+	usage: Usage,
+	diagnostic?: PromptCacheDiagnostic
+): ContextUsageState {
+	const reportedInput = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+	const reportedTokens = reportedInput + usage.outputTokens;
+	const estimate = diagnostic?.estimatedInputTokens;
+	// Character-based estimates vary by tokenizer. Require both a large ratio and
+	// a large absolute difference before falling back; media payloads have no estimate.
+	if (estimate !== undefined && reportedInput > Math.max(estimate * 4, estimate + 32_768)) {
+		return { model, tokens: estimate + usage.outputTokens, basis: "estimate", reportedTokens };
+	}
+	return {
+		model,
+		tokens: reportedTokens > 0 ? reportedTokens : null,
+		basis: reportedTokens > 0 ? "request" : "unknown",
+	};
+}
 
 export const UsageTurnSummarySchema = StrictObject({
 	turnId: Id,

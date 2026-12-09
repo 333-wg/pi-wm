@@ -66,6 +66,15 @@ export class PromptCacheObserver {
 			.map(message)
 			.map(digest);
 		const { tools, system, instructions, messages: _messages, input: _input, stream: _stream, ...parameters } = body;
+		// Count the input that is actually serialized, including tool schemas. Do
+		// not treat image/audio/file encodings or remote media URLs as text tokens.
+		const inputText = JSON.stringify({ system, instructions, tools, messages: source });
+		const hasMedia =
+			/"type"\s*:\s*"(?:image|image_url|input_image|input_audio|audio|file|input_file|document|video)[^"]*"/.test(
+				inputText
+			);
+		const nonAscii = inputText.match(/[\u0080-\uFFFF]/g)?.length ?? 0;
+		const estimatedInputTokens = Math.ceil((inputText.length - nonAscii) / 3 + nonAscii);
 		const current: Observation = {
 			model: digest([model.api, model.provider, model.id, model.baseUrl]),
 			system: digest([blocks(system), instructions, source.filter(systemMessage).map(message)]),
@@ -99,6 +108,7 @@ export class PromptCacheObserver {
 									: "unchanged";
 		this.#current = {
 			basis: "provider_payload",
+			...(!hasMedia ? { estimatedInputTokens } : {}),
 			change,
 			systemDigest: current.system,
 			toolsDigest: current.tools,

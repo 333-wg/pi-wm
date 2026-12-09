@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Value } from "typebox/value";
-import { WebEvidenceSchema, type WebEvidence } from "@wuming/protocol";
+import { WebEvidenceSchema, requestContextUsage, type WebEvidence } from "@wuming/protocol";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, ToolResultMessage, Usage as PiUsage } from "@earendil-works/pi-ai";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai";
@@ -973,14 +973,16 @@ export class PiAgentRuntime implements AgentRuntime, AsyncDisposable {
 				// Failed/zero-usage responses must not replace a valid occupancy with zero.
 				const tokens =
 					assistant.usage.input + assistant.usage.cacheRead + assistant.usage.cacheWrite + assistant.usage.output;
-				if (assistant.stopReason !== "error" && assistant.stopReason !== "aborted" && tokens > 0) {
-					input.onContextUsage?.({
-						model: { provider: assistant.provider, id: assistant.model },
-						tokens,
-						basis: "request",
-					});
-				}
 				const cacheDiagnostic = session.getCacheDiagnostic?.();
+				if (assistant.stopReason !== "error" && assistant.stopReason !== "aborted" && tokens > 0) {
+					input.onContextUsage?.(
+						requestContextUsage(
+							{ provider: assistant.provider, id: assistant.model },
+							mapUsage(assistant.usage),
+							cacheDiagnostic
+						)
+					);
+				}
 				recordRequest({
 					requestId: item.id,
 					...(cacheDiagnostic ? { cacheDiagnostic } : {}),

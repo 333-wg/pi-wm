@@ -5,7 +5,7 @@ import type {
 	Usage,
 	UsageRequestSummary,
 } from "@wuming/protocol";
-import { sessionUsageRequests } from "@wuming/protocol";
+import { requestContextUsage, sessionUsageRequests } from "@wuming/protocol";
 
 export interface CacheUsage {
 	inputTokens: number;
@@ -47,6 +47,7 @@ export interface ContextUsage {
 	/** Clamped to 1 so an over-budget estimate cannot overflow the bar. */
 	ratio: number | null;
 	basis: ContextUsageState["basis"];
+	reportedTokens?: number;
 	cache?: {
 		latest: CacheUsage | undefined;
 		session: CacheUsage;
@@ -111,7 +112,10 @@ export function estimateContext(
 	if (snapshot.contextUsage) {
 		const current = snapshot.contextUsage;
 		return sameModel(current.model)
-			? occupancy(current.basis === "unknown" ? null : current.tokens, current.basis)
+			? {
+					...occupancy(current.basis === "unknown" ? null : current.tokens, current.basis),
+					...(current.reportedTokens === undefined ? {} : { reportedTokens: current.reportedTokens }),
+				}
 			: occupancy(null, "unknown");
 	}
 	const request = allRequests.at(-1);
@@ -120,9 +124,11 @@ export function estimateContext(
 	// Compatibility with older snapshots. Whole-turn totals sum many requests and
 	// cannot represent the occupancy of any single context window.
 	if (!request || !sameModel(request.model)) return occupancy(null, "unknown");
-	const usage = request.usage;
-	const tokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens;
-	return tokens > 0 ? occupancy(tokens, "request") : occupancy(null, "unknown");
+	const current = requestContextUsage(request.model, request.usage, request.cacheDiagnostic);
+	return {
+		...occupancy(current.tokens, current.basis),
+		...(current.reportedTokens === undefined ? {} : { reportedTokens: current.reportedTokens }),
+	};
 }
 
 /** Thresholds mirror the budget warnings: comfortable, tight, nearly full. */

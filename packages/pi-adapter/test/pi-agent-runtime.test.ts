@@ -6,6 +6,7 @@ import { SessionOrchestrator, SqliteOrchestratorStore, type DurableOperation } f
 import type { ContextUsageState, SessionSnapshot, TranscriptItem, UsageRequestSummary } from "@wuming/protocol";
 import { describe, expect, it } from "vitest";
 import { PiAgentRuntime, type PiSessionLike } from "../src/index.js";
+import { PromptCacheObserver } from "../src/cache-diagnostics.js";
 
 const zeroUsage = {
 	inputTokens: 0,
@@ -253,6 +254,39 @@ it("reports each completed model request while the tool loop is still running", 
 	expect(new Set(observed.map((request) => request.requestId)).size).toBe(2);
 });
 
+it("uses a payload estimate for inflated provider context and preserves original request accounting", async () => {
+	const session = new FakePiSession();
+	const observer = new PromptCacheObserver();
+	observer.observe(
+		{ messages: [{ role: "user", content: "reference ".repeat(12000) }] },
+		{ ...snapshot.model, api: "openai-completions", baseUrl: "https://unused.invalid" }
+	);
+	Object.assign(session, { getCacheDiagnostic: () => observer.diagnostic });
+	const contexts: ContextUsageState[] = [];
+	session.emitScript = async (current) => {
+		const message = assistant([{ type: "text", text: "OK" }], "stop", 28107, 1);
+		message.usage.cacheRead = 299546;
+		message.usage.totalTokens = 327654;
+		current.emit({ type: "message_end", message });
+	};
+	const result = await new PiAgentRuntime({ createSession: async () => session }).executeTurn({
+		operation: operation([{ type: "text", text: "inspect" }]),
+		snapshot,
+		signal: new AbortController().signal,
+		onProgress: () => {},
+		onContextUsage: (value) => contexts.push(value),
+	});
+	expect(contexts).toEqual([
+		{
+			model: snapshot.model,
+			tokens: observer.diagnostic!.estimatedInputTokens! + 1,
+			basis: "estimate",
+			reportedTokens: 327654,
+		},
+	]);
+	expect(result.requests?.[0]?.usage).toMatchObject({ totalTokens: 327654, cacheReadTokens: 299546 });
+});
+
 it("records verified mid-turn skill loads without mutating operation selections", async () => {
 	const session = new FakePiSession();
 	session.emitScript = async (current) => {
@@ -402,6 +436,7 @@ it("captures native automatic compaction summaries and accounts for their model 
 		{
 			reason: "threshold",
 			summary: "Keep the verified implementation decisions.",
+			firstKeptEntryId: "pi-entry-8",
 			tokensBefore: 9000,
 			estimatedTokensAfter: 2100,
 			usage: {

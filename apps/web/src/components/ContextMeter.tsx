@@ -15,7 +15,13 @@ function describeOccupancy(usage: ContextUsage, t: Translate): string {
 		percent: Math.round(usage.ratio * 100),
 		tokens: usage.tokens.toLocaleString("en-US"),
 		window: usage.contextWindow.toLocaleString("en-US"),
-		basis: t(usage.basis === "compaction" ? "contextCompactedBasis" : "contextRequestBasis"),
+		basis: t(
+			usage.basis === "compaction"
+				? "contextCompactedBasis"
+				: usage.basis === "estimate"
+					? "contextLocalBasis"
+					: "contextRequestBasis"
+		),
 	});
 }
 
@@ -53,7 +59,15 @@ export function ContextDetails({ usage }: { usage: ContextUsage }) {
 						</>
 					)}
 				</strong>
-				<span>{usage.basis === "compaction" ? t("compactedEstimate") : t("currentOccupancy")}</span>
+				<span>
+					{t(
+						usage.basis === "compaction"
+							? "compactedEstimate"
+							: usage.basis === "estimate"
+								? "contextLocalEstimate"
+								: "contextProviderReported"
+					)}
+				</span>
 			</div>
 			<div className="context-detail-track" role="img" aria-label={describeOccupancy(usage, t)}>
 				<i style={{ width: (percent ?? 0) + "%" }} />
@@ -61,6 +75,12 @@ export function ContextDetails({ usage }: { usage: ContextUsage }) {
 			<div className="context-detail-tokens">
 				{count(usage.tokens ?? undefined)} / {count(usage.contextWindow)} <span>tokens</span>
 			</div>
+			{usage.basis === "estimate" && (
+				<p className="context-usage-note context-usage-warning">
+					{t("contextReportMismatch", { count: count(usage.reportedTokens) })}
+				</p>
+			)}
+			<p className="context-usage-note">{t("contextWindowHint")}</p>
 			<div className="context-cache-heading">
 				{t("cacheHitRate")} <span>{t("inputTokens")}</span>
 			</div>
@@ -91,6 +111,9 @@ export function ContextDetails({ usage }: { usage: ContextUsage }) {
 					{usage.cache?.demo && <span title={t("cacheDemoHint")}> · {t("cacheDemoLabel")}</span>}
 				</summary>
 				{usage.cache?.demo && <p>{t("cacheDemoHint")}</p>}
+				{usage.cache?.diagnostic?.estimatedInputTokens !== undefined && (
+					<p>{t("contextInputEstimate", { count: count(usage.cache.diagnostic.estimatedInputTokens) })}</p>
+				)}
 				<table>
 					<caption>{t("inputUsage")}</caption>
 					<thead>
@@ -315,7 +338,9 @@ export function ContextMeter({ usage }: { usage: ContextUsage }) {
 		<ContextPopover usage={usage} className={"context-meter level-" + contextLevel(usage.ratio ?? 0)}>
 			<span className="context-head">
 				<span>{t("context")}</span>
-				<strong>{percent === null ? t("awaitingUpdate") : percent + "%"}</strong>
+				<strong>
+					{percent === null ? t("awaitingUpdate") : (usage.basis === "estimate" ? "≈ " : "") + percent + "%"}
+				</strong>
 			</span>
 			<span className="context-bar" role="img" aria-label={describeOccupancy(usage, t)}>
 				<i style={{ width: (percent ?? 0) + "%" }} />
@@ -324,12 +349,15 @@ export function ContextMeter({ usage }: { usage: ContextUsage }) {
 				<span>
 					{usage.tokens === null ? "--" : formatTokens(usage.tokens)} / {formatTokens(usage.contextWindow)}
 				</span>
-				{usage.ratio !== null && usage.ratio >= 0.75 ? (
+				{usage.basis === "estimate" ? (
+					<span>{t("contextLocalEstimate")}</span>
+				) : usage.ratio !== null && usage.ratio >= 0.75 ? (
 					<span>{t("compactSuggestion")}</span>
 				) : (
 					usage.basis === "compaction" && <span>{usage.tokens === null ? t("compacted") : t("compactedEstimate")}</span>
 				)}
 			</span>
+			{usage.basis === "estimate" && <span className="context-usage-note">{t("contextReportMismatchShort")}</span>}
 		</ContextPopover>
 	);
 }
@@ -342,7 +370,8 @@ export function ContextPill({ usage }: { usage: ContextUsage }) {
 		<ContextPopover usage={usage} className={"context-pill level-" + contextLevel(usage.ratio ?? 0)}>
 			<Gauge size={13} />
 			<span>
-				{t("context")} {percent === null ? t("awaitingUpdate") : percent + "%"}
+				{t("context")}{" "}
+				{percent === null ? t("awaitingUpdate") : (usage.basis === "estimate" ? "≈ " : "") + percent + "%"}
 			</span>
 		</ContextPopover>
 	);

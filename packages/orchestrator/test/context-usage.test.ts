@@ -128,4 +128,36 @@ describe("durable context occupancy", () => {
 		expect(store.loadSnapshot(sessionId)?.contextUsage).toEqual({ model, tokens: 40, basis: "request" });
 		expect(store.loadEvents(sessionId).filter((event) => event.type === "session.context.updated")).toHaveLength(1);
 	});
+	it("persists estimate provenance and updated provider counts through replay", async () => {
+		const { store, orchestrator, sessionId, model } = await setup({
+			executeTurn: async (input) => {
+				const context = {
+					model: input.snapshot.model,
+					tokens: 40000,
+					basis: "estimate" as const,
+					reportedTokens: 327654,
+				};
+				input.onContextUsage?.(context);
+				input.onContextUsage?.({ ...context, reportedTokens: 330000 });
+				return { items: [] };
+			},
+		});
+		await orchestrator.acceptTurn({
+			principalId: "u",
+			idempotencyKey: "estimate",
+			sessionId,
+			mode: "prompt",
+			content: [{ type: "text", text: "continue" }],
+		});
+		await orchestrator.drainSession(sessionId, "worker");
+		expect(store.loadSnapshot(sessionId)?.contextUsage).toEqual({
+			model,
+			tokens: 40000,
+			basis: "estimate",
+			reportedTokens: 330000,
+		});
+		expect(replaySessionEvents(store.loadEvents(sessionId))?.contextUsage).toEqual(
+			store.loadSnapshot(sessionId)?.contextUsage
+		);
+	});
 });

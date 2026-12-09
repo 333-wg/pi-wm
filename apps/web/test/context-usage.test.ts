@@ -3,6 +3,7 @@ import { renderLocalized as renderToStaticMarkup } from "./render-localized.js";
 import type { PromptCacheDiagnostic, SessionSnapshot, Usage } from "@wuming/protocol";
 import { describe, expect, it } from "vitest";
 import { cacheUsage, estimateContext } from "../src/lib/context-usage.js";
+import { requestContextUsage } from "@wuming/protocol";
 import { ContextDetails, ContextMeter, ContextPill } from "../src/components/ContextMeter.js";
 
 const model = { provider: "test", id: "large" };
@@ -32,6 +33,38 @@ const snapshot: SessionSnapshot = {
 };
 
 describe("context occupancy", () => {
+	it("labels a local estimate and retains the reported value and cache accounting", () => {
+		const value = estimateContext(
+			{
+				...snapshot,
+				contextUsage: { model, tokens: 40001, basis: "estimate", reportedTokens: 327654 },
+			},
+			1000000
+		)!;
+		expect(value).toMatchObject({ tokens: 40001, ratio: 0.040001, reportedTokens: 327654 });
+		const html = renderToStaticMarkup(createElement(ContextDetails, { usage: value }));
+		expect(html).toContain("本地估算");
+		expect(html).toContain("327,654");
+		expect(html).toContain("工具定义");
+		expect(renderToStaticMarkup(createElement(ContextMeter, { usage: value }))).toContain("≈ 4%");
+		expect(renderToStaticMarkup(createElement(ContextPill, { usage: value }))).toContain("≈ 4%");
+		expect(value.cache?.session.inputTokens).toBe(90000);
+	});
+	it("keeps normal Anthropic and OpenAI-compatible cache categories within a single request", () => {
+		for (const [inputTokens, cacheReadTokens, cacheWriteTokens] of [
+			[100, 800, 100],
+			[200, 800, 0],
+		]) {
+			const normalized = {
+				...usage,
+				inputTokens: inputTokens!,
+				cacheReadTokens: cacheReadTokens!,
+				cacheWriteTokens: cacheWriteTokens!,
+				outputTokens: 10,
+			};
+			expect(requestContextUsage(model, normalized)).toEqual({ model, tokens: 1010, basis: "request" });
+		}
+	});
 	it("retains completed cache observations while a new request is pending", () => {
 		const hash = `sha256:${"a".repeat(64)}`;
 		const cacheDiagnostic: PromptCacheDiagnostic = {

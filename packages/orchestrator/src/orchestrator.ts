@@ -5371,7 +5371,8 @@ export class SessionOrchestrator {
 			previous?.model.provider === contextUsage.model.provider &&
 			previous.model.id === contextUsage.model.id &&
 			previous.tokens === contextUsage.tokens &&
-			previous.basis === contextUsage.basis
+			previous.basis === contextUsage.basis &&
+			previous.reportedTokens === contextUsage.reportedTokens
 		)
 			return snapshot;
 		const event: SessionEvent = {

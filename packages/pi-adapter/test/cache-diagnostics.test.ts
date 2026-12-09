@@ -12,6 +12,32 @@ const payload = () => ({
 });
 
 describe("provider payload cache diagnostics", () => {
+	it.each(["openai-completions", "openai-responses", "anthropic-messages"])(
+		"estimates serialized %s input including system text, tools and history",
+		(api) => {
+			const observer = new PromptCacheObserver();
+			const messages = [{ role: "user", content: "你好".repeat(1000) }];
+			const body = api === "openai-responses" ? { input: messages } : { messages };
+			observer.observe(body, { ...model, api });
+			const baseline = observer.diagnostic!.estimatedInputTokens!;
+			expect(baseline).toBeGreaterThanOrEqual(2000);
+			observer.observe(
+				{ ...body, system: "policy ".repeat(1000), tools: [{ name: "read", description: "schema ".repeat(1000) }] },
+				{ ...model, api }
+			);
+			expect(observer.diagnostic!.estimatedInputTokens!).toBeGreaterThan(baseline + 4000);
+		}
+	);
+
+	it.each(["image", "image_url", "input_image", "input_audio", "file", "input_file", "document", "video"])(
+		"does not use text estimates to override %s usage",
+		(type) => {
+			const observer = new PromptCacheObserver();
+			observer.observe({ messages: [{ role: "user", content: [{ type, data: "encoded-media" }] }] }, model);
+			expect(observer.diagnostic?.estimatedInputTokens).toBeUndefined();
+		}
+	);
+
 	it("tracks append-only history, request intervals and rewrites without storing bodies", () => {
 		const observer = new PromptCacheObserver();
 		observer.observe(payload(), model, 100);
