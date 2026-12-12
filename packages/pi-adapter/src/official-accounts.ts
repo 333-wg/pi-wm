@@ -65,6 +65,7 @@ function validCredential(value: unknown): value is OAuthCredential {
 /** One shared instance per gateway serializes refresh/logout and atomic encrypted writes. */
 export class OfficialCredentialStore implements CredentialStore {
 	#data: Record<string, OAuthCredential> = {};
+	#loadError: Error | undefined;
 	#queue: Promise<unknown> = Promise.resolve();
 	constructor(
 		private readonly filePath: string,
@@ -99,9 +100,15 @@ export class OfficialCredentialStore implements CredentialStore {
 				if (!isOfficialProvider(id) || !validCredential(credential)) throw new Error();
 			}
 			this.#data = decoded.accounts;
+			this.#loadError = undefined;
 		} catch {
-			throw new Error("Cannot decrypt official accounts; check the model encryption key and account file");
+			this.#data = {};
+			this.#loadError = new Error("Cannot decrypt official accounts; check the model encryption key and account file");
+			console.warn(`${this.#loadError.message}. Official account changes are disabled until the store can be loaded.`);
 		}
+	}
+	assertWritable(): void {
+		if (this.#loadError) throw this.#loadError;
 	}
 	expires(id: string): number | undefined {
 		return this.#data[id]?.expires;
@@ -126,6 +133,7 @@ export class OfficialCredentialStore implements CredentialStore {
 		return this.#serialize(async () => {
 			if (!isOfficialProvider(id)) throw new Error("Unknown official provider");
 			options?.signal?.throwIfAborted();
+			this.assertWritable();
 			const next = await fn(await this.read(id));
 			options?.signal?.throwIfAborted();
 			if (next !== undefined) {
@@ -144,6 +152,7 @@ export class OfficialCredentialStore implements CredentialStore {
 		});
 	}
 	async #persist(accounts: Record<string, OAuthCredential>): Promise<void> {
+		this.assertWritable();
 		await mkdir(dirname(this.filePath), { recursive: true });
 		const iv = randomBytes(12);
 		const cipher = createCipheriv("aes-256-gcm", this.key, iv);
@@ -234,6 +243,7 @@ export class OfficialAccountManager {
 	}
 	start(id: OfficialProvider, method: "browser" | "device_code" = "browser"): Promise<void> {
 		return this.#serialize(id, async () => {
+			this.credentials.assertWritable();
 			await this.#cancel(id);
 			const provider = this.#providers.find((p) => p.id === id);
 			if (!provider?.auth.oauth) throw new Error("Official account login is unavailable");

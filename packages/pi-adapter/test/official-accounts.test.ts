@@ -54,15 +54,33 @@ describe("official credentials", () => {
 		await restored.load();
 		expect(await restored.list()).toEqual([]);
 	});
-	it("fails closed for wrong keys, corruption and invalid provider IDs", async () => {
-		const { root, store } = await setup();
+	it("keeps unreadable credentials unavailable and blocks writes without replacing the file", async () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { root, key, store, provider } = await setup();
+		const path = join(root, "accounts.enc");
 		await expect(store.modify("custom-relay", async () => credential())).rejects.toThrow("Unknown");
 		await store.modify("official-claude", async () => credential());
-		await expect(new OfficialCredentialStore(join(root, "accounts.enc"), randomBytes(32)).load()).rejects.toThrow(
-			"Cannot decrypt"
-		);
-		await writeFile(join(root, "accounts.enc"), "broken");
-		await expect(store.load()).rejects.toThrow("Cannot decrypt");
+		const original = await readFile(path, "utf8");
+		const locked = new OfficialCredentialStore(path, randomBytes(32));
+		await locked.load();
+		const manager = new OfficialAccountManager(locked, [provider]);
+		managers.push(manager);
+		const update = vi.fn(async () => credential());
+		expect(await locked.list()).toEqual([]);
+		await expect(manager.start("official-claude")).rejects.toThrow("Cannot decrypt");
+		await expect(manager.logout("official-claude")).rejects.toThrow("Cannot decrypt");
+		await expect(locked.modify("official-claude", update)).rejects.toThrow("Cannot decrypt");
+		expect(update).not.toHaveBeenCalled();
+		expect(await readFile(path, "utf8")).toBe(original);
+		const restored = new OfficialCredentialStore(path, key);
+		await restored.load();
+		expect(await restored.read("official-claude")).toMatchObject({ access: "private-access" });
+
+		await writeFile(path, "broken");
+		await store.load();
+		expect(await store.read("official-claude")).toBeUndefined();
+		await expect(store.delete("official-claude")).rejects.toThrow("Cannot decrypt");
+		expect(await readFile(path, "utf8")).toBe("broken");
 	});
 	it("serializes rotation against logout and does not lose other providers", async () => {
 		const { store } = await setup();

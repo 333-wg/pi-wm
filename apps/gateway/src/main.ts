@@ -1249,10 +1249,12 @@ async function main(): Promise<void> {
 						mediaSkillRoutingFragment(availableTools),
 						mediaStatusFragment(mediaModels.list(), availableTools)
 					);
-				const retainedMemories = store.listWorkspaceMemoryRecords(snapshot.session.workspaceId, {
-					limit: 32,
-					excludeSessionIds: [...(agency.teams?.internalSessionIds() ?? []), ...store.scheduledTaskSessionIds()],
-				}).filter((record) => record.status === "active" || record.status === "confirmed");
+				const retainedMemories = store
+					.listWorkspaceMemoryRecords(snapshot.session.workspaceId, {
+						limit: 32,
+						excludeSessionIds: [...(agency.teams?.internalSessionIds() ?? []), ...store.scheduledTaskSessionIds()],
+					})
+					.filter((record) => record.status === "active" || record.status === "confirmed");
 				if (retainedMemories.length > 0) {
 					const navigation = buildMemoryNavigation(
 						retainedMemories,
@@ -1441,9 +1443,7 @@ async function main(): Promise<void> {
 								evidenceClass: input.evidenceClass,
 							});
 							const transcript = snapshot.transcript;
-							const sourceTranscript = [...transcript]
-								.reverse()
-								.find((item) => item.type === "user");
+							const sourceTranscript = [...transcript].reverse().find((item) => item.type === "user");
 							const sourceItems = (sourceTranscript ? [sourceTranscript] : transcript).map((item) => ({
 								id: item.id,
 								type: item.type,
@@ -1542,7 +1542,7 @@ async function main(): Promise<void> {
 						...createSkillTools(
 							skillManager,
 							snapshot.session.workspaceId,
-							await skillManager.listEnabled(snapshot.session.workspaceId),
+							availableTools.has("skill_list") ? [] : await skillManager.listEnabled(snapshot.session.workspaceId),
 							{ availableTools, ...(mediaModels ? { mediaModels: () => mediaModels.list() } : {}) }
 						)
 					);

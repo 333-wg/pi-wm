@@ -102,13 +102,16 @@ describe("model-driven skill discovery", () => {
 			}
 			const load = tools.find((tool) => tool.name === "skill_load");
 			if (load) {
-				expect(load.description).toContain(fragment.content);
-				expect(load.description).toContain('"id":"debug"');
-				expect(load.description).toContain("Load an applicable skill with skill_load BEFORE work");
+				expect(fragment.content).toContain('"id":"debug"');
 				if (availableTools.has("skill_list")) {
-					expect(load.description).toContain("Browse omitted descriptions with skill_list");
-					expect(load.description).toContain("recheck current availability with skill_list");
-				} else expect(load.description).toContain("Further skill discovery is unavailable");
+					expect(load.description).not.toContain(fragment.content);
+					expect(load.description).not.toContain('"id":"debug"');
+					expect(load.description).toContain("recheck current availability");
+				} else {
+					expect(load.description).toContain(fragment.content);
+					expect(load.description).toContain("Load an applicable skill with skill_load BEFORE work");
+					expect(load.description).toContain("Further skill discovery is unavailable");
+				}
 			}
 		}
 	);
@@ -278,10 +281,35 @@ describe("model-driven skill discovery", () => {
 		}
 	);
 
-	it("places bounded eligible summaries in the load tool without instruction bodies", async () => {
+	it("updates discovery when skills change without changing the serialized tool contract", async () => {
+		const { manager, invoke } = await fixture();
+		const before = await manager.listEnabled("workspace");
+		expect(skillDiscoveryFragment(before).content).toContain('"id":"research"');
+		await manager.setEnabled("research", false);
+		const after = await manager.listEnabled("workspace");
+		expect(skillDiscoveryFragment(after).content).not.toContain('"id":"research"');
+		const wire = (summaries: typeof before) =>
+			JSON.stringify(
+				createSkillTools(manager, "workspace", summaries).map(({ name, description, parameters }) => ({
+					name,
+					description,
+					parameters,
+				}))
+			);
+		expect(wire(after)).toBe(wire(before));
+		const page = await invoke("skill_list", { limit: 20 });
+		const block = page.content[0];
+		if (block?.type !== "text") throw new Error("No page");
+		expect(JSON.parse(block.text).skills.map((skill: { id: string }) => skill.id)).not.toContain("research");
+		await expect(invoke("skill_load", { skillId: "research" })).rejects.toMatchObject({ protocolCode: "forbidden" });
+	});
+
+	it("keeps bounded eligible summaries in the restricted load tool without instruction bodies", async () => {
 		const { manager } = await fixture();
 		await manager.setEnabled("research", false);
-		const tools = createSkillTools(manager, "workspace", await manager.listEnabled("workspace"));
+		const tools = createSkillTools(manager, "workspace", await manager.listEnabled("workspace"), {
+			availableTools: new Set(["skill_load"]),
+		});
 		const description = tools.find((tool) => tool.name === "skill_load")!.description;
 		expect(description).toContain('"id":"debug"');
 		expect(description).not.toContain('"id":"research"');

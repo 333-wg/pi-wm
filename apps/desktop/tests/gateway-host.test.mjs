@@ -32,6 +32,18 @@ test("desktop launch ignores inherited gateway and Electron overrides", () => {
 	assert.equal(env.WUMING_PORT, "0");
 });
 
+test("desktop launch forwards only an explicitly configured Pi cache preference", () => {
+	for (const value of ["short", "long", "none"]) {
+		const env = gatewayEnvironment(
+			{ WUMING_PI_CACHE_RETENTION: value, WUMING_PI_AUTO_COMPACTION: "false" },
+			{ ...options, token: "fresh" }
+		);
+		assert.equal(env.WUMING_PI_CACHE_RETENTION, value);
+		assert.equal(env.WUMING_PI_AUTO_COMPACTION, undefined);
+	}
+	assert.equal(gatewayEnvironment({}, { ...options, token: "fresh" }).WUMING_PI_CACHE_RETENTION, undefined);
+});
+
 test("IPC readiness and shutdown own only this child", async () => {
 	const host = new GatewayHost(options);
 	try {

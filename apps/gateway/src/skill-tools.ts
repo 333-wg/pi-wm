@@ -105,9 +105,14 @@ export function createSkillTools(
 	options: { mediaModels?: () => MediaDefaults; availableTools?: ReadonlySet<string> } = {}
 ): ToolDefinition[] {
 	const availableTools = options.availableTools ?? new Set(["skill_list", "skill_load"]);
-	const availabilityHint = availableTools.has("skill_list") ? " (recheck current availability with skill_list)" : "";
-	const discovery = summaries.length
-		? `\n\nSelect by task meaning from these summaries${availabilityHint}:\n${skillDiscoveryFragment(summaries, 8000, availableTools).content}`
+	// With skill_list available, keep the catalog in per-turn context rather than
+	// embedding a stale duplicate in the provider's tool schema.
+	const discovery =
+		!availableTools.has("skill_list") && summaries.length
+			? `\n\nSelect by task meaning from these summaries:\n${skillDiscoveryFragment(summaries, 8000, availableTools).content}`
+			: "";
+	const discoveryHint = availableTools.has("skill_list")
+		? " Use the current skill summaries in context; use skill_list to browse omitted summaries or recheck current availability."
 		: "";
 	return [
 		defineTool({
@@ -158,6 +163,7 @@ export function createSkillTools(
 			label: "Load skill",
 			description:
 				"REQUIRED before task work when a listed skill applies, including small diagnosis and single-function review. Load the matching instructions BEFORE ls/read_file, not after completing the task. Skip unrelated skills. Can also load an optional UTF-8 reference/script/asset; reading a script never runs it. Disabled and manual-only skills cannot be loaded by this tool." +
+				discoveryHint +
 				discovery,
 			promptSnippet: "Load task-specific instructions or a supporting text resource on demand",
 			promptGuidelines: [

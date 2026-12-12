@@ -25,6 +25,14 @@ import { ChildConversationMenu } from "./components/ChildConversations.js";
 import { CompactionActivity } from "./components/CompactionActivity.js";
 import { GoalActivityCard } from "./components/GoalActivityCard";
 import { McpView } from "./components/McpView.js";
+import { ModelContextFields } from "./components/ModelContextFields.js";
+import {
+	findOfficialModelContext,
+	recommendedModelContexts,
+	resolveModelContextLimits,
+	type ModelContextMode,
+	type OfficialModelContext,
+} from "@wuming/protocol";
 import { ComputerUseSettings, useComputerUse } from "./components/ComputerUseSettings.js";
 import { TeamLaunchNotice } from "./components/TeamLaunchNotice.js";
 import { BackgroundTaskPanel } from "./components/BackgroundTasks.js";
@@ -590,6 +598,8 @@ function CustomModelSettings({
 	const t = useT();
 	const [services, setServices] = useState<CustomModelService[]>([]);
 	const [mediaModels, setMediaModels] = useState<CustomModelSettingsValue[]>([]);
+	const [officialContexts, setOfficialContexts] = useState<OfficialModelContext[]>();
+	const [addContextMode, setAddContextMode] = useState<ModelContextMode>();
 	const [kindOverrides, setKindOverrides] = useState<Record<string, CustomModelKind>>({});
 	const [baseUrl, setBaseUrl] = useState("");
 	const [apiKey, setApiKey] = useState("");
@@ -598,8 +608,8 @@ function CustomModelSettings({
 	const [modelQuery, setModelQuery] = useState("");
 	const [name, setName] = useState("");
 	const [api, setApi] = useState<CustomModelApi>("openai-completions");
-	const [contextWindow, setContextWindow] = useState("258000");
-	const [maxOutputTokens, setMaxOutputTokens] = useState("16384");
+	const [contextWindow, setContextWindow] = useState("32768");
+	const [maxOutputTokens, setMaxOutputTokens] = useState("4096");
 	const [busy, setBusy] = useState(false);
 	const [loadingService, setLoadingService] = useState<string>();
 	const [testingModel, setTestingModel] = useState<string>();
@@ -628,11 +638,46 @@ function CustomModelSettings({
 			.catch((cause) => {
 				if (active) setError(cause instanceof Error ? cause.message : String(cause));
 			});
+		void fetch("/api/model-presets")
+			.then((response) => {
+				if (!response.ok) throw new Error(String(response.status));
+				return response.json();
+			})
+			.then((data: { official?: OfficialModelContext[] }) => {
+				if (active) setOfficialContexts(Array.isArray(data.official) ? data.official : []);
+			})
+			.catch(() => {
+				if (active) setOfficialContexts([]);
+			});
 		return () => {
 			active = false;
 		};
 	}, [onListServices, onListMedia, revision]);
+	const modelKind = (id: string) =>
+		kindOverrides[id] ?? discovery?.models.find((model) => model.id === id)?.kind ?? "chat";
+	const matchOfficial = (url: string, id: string, protocol: CustomModelApi) =>
+		findOfficialModelContext(officialContexts ?? [], url, id, protocol);
+	const selectedChatIds = selectedIds.filter((id) => modelKind(id) === "chat");
+	const canFollowOfficial =
+		!!discovery &&
+		selectedChatIds.length > 0 &&
+		selectedChatIds.every((id) => matchOfficial(discovery.baseUrl, id, api));
+	const activeAddMode = addContextMode ?? (canFollowOfficial ? "official" : "manual");
+	const editOfficial = editing ? matchOfficial(editing.baseUrl, editing.model.id, editing.api) : undefined;
+	const editLimits = editing && resolveModelContextLimits(editing, editing.contextMode, editOfficial);
+	const addFallback = { contextWindow: Number(contextWindow), maxOutputTokens: Number(maxOutputTokens) };
+	const addLimitsFor = (id: string) =>
+		resolveModelContextLimits(
+			addFallback,
+			activeAddMode,
+			discovery ? matchOfficial(discovery.baseUrl, id, api) : undefined
+		);
+	const addLimits =
+		selectedChatIds.length === 1
+			? addLimitsFor(selectedChatIds[0]!)
+			: resolveModelContextLimits(addFallback, activeAddMode, undefined);
 	const resetDiscovery = () => {
+		setAddContextMode(undefined);
 		setKindOverrides({});
 		setDiscovery(undefined);
 		setSelectedIds([]);
@@ -648,6 +693,7 @@ function CustomModelSettings({
 			if (!baseUrl.trim() || !apiKey) throw new Error(t("fillBaseUrlAndKey"));
 			const result = await onDiscover({ baseUrl: baseUrl.trim(), apiKey });
 			setDiscovery(result);
+			setAddContextMode(undefined);
 			setKindOverrides({});
 			setBaseUrl(result.baseUrl);
 			setApiKey("");
@@ -672,6 +718,7 @@ function CustomModelSettings({
 		try {
 			const result = await onRefreshService(service.provider);
 			setDiscovery(result);
+			setAddContextMode(undefined);
 			setKindOverrides({});
 			setApi(result.api);
 			setSelectedIds([]);
@@ -716,6 +763,8 @@ function CustomModelSettings({
 		setMessage(undefined);
 		try {
 			if (!discovery || selectedIds.length === 0) throw new Error(t("getModelsFirst"));
+			if (selectedChatIds.length && activeAddMode === "official" && !canFollowOfficial)
+				throw new Error(t("modelContextUnavailable"));
 			const configs: CustomModelConfig[] = selectedIds.map((id) => {
 				const selected = discovery.models.find((model) => model.id === id);
 				return {
@@ -726,8 +775,9 @@ function CustomModelSettings({
 					api,
 					baseUrl: discovery.baseUrl,
 					input: ["text", "image"],
-					contextWindow: Number(contextWindow),
-					maxOutputTokens: Number(maxOutputTokens),
+					...(modelKind(id) === "chat"
+						? { contextMode: activeAddMode, ...addLimitsFor(id) }
+						: recommendedModelContexts["recommended-32k"]),
 				};
 			});
 			await onConfigure(configs);
@@ -785,8 +835,11 @@ function CustomModelSettings({
 					baseUrl: editing.baseUrl,
 					input: editing.input,
 					thinkingOverride: editing.thinkingOverride ?? "auto",
-					contextWindow: editing.contextWindow,
-					maxOutputTokens: editing.maxOutputTokens,
+					...(editing.kind === undefined || editing.kind === "chat"
+						? { contextMode: editing.contextMode ?? "manual" }
+						: { contextMode: "manual" as const }),
+					contextWindow: editLimits?.contextWindow ?? editing.contextWindow,
+					maxOutputTokens: editLimits?.maxOutputTokens ?? editing.maxOutputTokens,
 				},
 			]);
 			setMessage(t("modelUpdated", { name: editing.name }));
@@ -954,36 +1007,18 @@ function CustomModelSettings({
 							required
 						/>
 					</label>
-					<div className="custom-model-inline">
-						<label>
-							{t("contextLength")}
-							<input
-								type="number"
-								min="1"
-								value={editing.contextWindow}
-								onChange={(event) =>
-									setEditing((current) =>
-										current ? { ...current, contextWindow: Number(event.target.value) } : current
-									)
-								}
-								required
-							/>
-						</label>
-						<label>
-							{t("maxOutput")}
-							<input
-								type="number"
-								min="1"
-								value={editing.maxOutputTokens}
-								onChange={(event) =>
-									setEditing((current) =>
-										current ? { ...current, maxOutputTokens: Number(event.target.value) } : current
-									)
-								}
-								required
-							/>
-						</label>
-					</div>
+					{(!editing.kind || editing.kind === "chat") && editLimits && (
+						<ModelContextFields
+							mode={editing.contextMode ?? "manual"}
+							officialAvailable={!!editOfficial}
+							loading={officialContexts === undefined}
+							contextWindow={editLimits.contextWindow || ""}
+							maxOutputTokens={editLimits.maxOutputTokens || ""}
+							onMode={(contextMode) => setEditing({ ...editing, ...editLimits, contextMode })}
+							onContext={(value) => setEditing({ ...editing, contextWindow: Number(value) })}
+							onOutput={(value) => setEditing({ ...editing, maxOutputTokens: Number(value) })}
+						/>
+					)}
 					<label>
 						{t("modelThinking")}
 						<select
@@ -1199,6 +1234,25 @@ function CustomModelSettings({
 							/>
 						</label>
 					)}
+					{selectedChatIds.length > 0 && (
+						<ModelContextFields
+							mode={activeAddMode}
+							officialAvailable={canFollowOfficial}
+							loading={officialContexts === undefined}
+							multiple={selectedChatIds.length > 1}
+							contextWindow={activeAddMode === "manual" ? contextWindow : addLimits.contextWindow}
+							maxOutputTokens={activeAddMode === "manual" ? maxOutputTokens : addLimits.maxOutputTokens}
+							onMode={(mode) => {
+								if (mode === "manual" && activeAddMode !== "manual") {
+									setContextWindow(String(addLimits.contextWindow));
+									setMaxOutputTokens(String(addLimits.maxOutputTokens));
+								}
+								setAddContextMode(mode);
+							}}
+							onContext={setContextWindow}
+							onOutput={setMaxOutputTokens}
+						/>
+					)}
 					<details className="custom-model-advanced">
 						<summary>{t("advancedSettings")}</summary>
 						<label>
@@ -1209,30 +1263,16 @@ function CustomModelSettings({
 								<option value="anthropic-messages">Anthropic Messages</option>
 							</select>
 						</label>
-						<div className="custom-model-inline">
-							<label>
-								{t("contextLength")}
-								<input
-									type="number"
-									min="1"
-									value={contextWindow}
-									onChange={(event) => setContextWindow(event.target.value)}
-									required
-								/>
-							</label>
-							<label>
-								{t("maxOutput")}
-								<input
-									type="number"
-									min="1"
-									value={maxOutputTokens}
-									onChange={(event) => setMaxOutputTokens(event.target.value)}
-									required
-								/>
-							</label>
-						</div>
 					</details>
-					<button className="primary-button" disabled={busy || selectedIds.length === 0}>
+					<button
+						className="primary-button"
+						disabled={
+							busy ||
+							selectedIds.length === 0 ||
+							(selectedChatIds.length > 0 &&
+								(officialContexts === undefined || (activeAddMode === "official" && !canFollowOfficial)))
+						}
+					>
 						<Plus size={14} />
 						{busy
 							? t("adding")
@@ -5773,17 +5813,16 @@ export function App() {
 		else processGroups.push({ key: group.key, ...(process ? { process } : {}), groups: [group] });
 	}
 
-		// Message actions remain available while a turn is running. Editing
-		// automatically stops the active turn in the client before submitting.
-	const branchDisabled =
-			client.connection !== "connected" || client.snapshot?.session.archivedAt !== undefined;
+	// Message actions remain available while a turn is running. Editing
+	// automatically stops the active turn in the client before submitting.
+	const branchDisabled = client.connection !== "connected" || client.snapshot?.session.archivedAt !== undefined;
 	const branchTitle =
 		client.snapshot?.session.archivedAt !== undefined
 			? "已归档会话为只读状态"
 			: client.connection !== "connected"
 				? "未连接到网关"
-					: active
-						? "发送编辑内容时会先停止当前任务"
+				: active
+					? "发送编辑内容时会先停止当前任务"
 					: "";
 	const runMessageAction = async (itemId: string, action: () => Promise<void>) => {
 		setMessageBusyId(itemId);

@@ -1753,10 +1753,9 @@ button {
 	max-width: min(88%, 720px);
 }
 .message-row.user .message-meta {
-	order: 1;
 	justify-content: flex-end;
 	flex-wrap: wrap;
-	margin: 5px 0 0;
+	margin-bottom: 5px;
 }
 .message-row.user .message-actions {
 	margin-left: 2px;

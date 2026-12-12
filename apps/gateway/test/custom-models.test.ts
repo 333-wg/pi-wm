@@ -51,6 +51,64 @@ describe("CustomModelRegistry", () => {
 		vi.useRealTimers();
 	});
 
+	it("persists context modes and passes the resolved limits to Pi", async () => {
+		const root = await mkdtemp(join(tmpdir(), "wuming-model-context-"));
+		try {
+			const options = { filePath: join(root, "models.enc"), encryptionKey: "test-key" };
+			const registry = new CustomModelRegistry(options);
+			const gpt = { ...config, id: "gpt-4o", baseUrl: "https://api.openai.com/v1/" };
+			const haiku = {
+				...config,
+				provider: "claude-service",
+				id: "claude-haiku-4-5",
+				baseUrl: "https://api.anthropic.com/v1",
+				api: "anthropic-messages" as const,
+			};
+			await expect(registry.set({ ...gpt, contextMode: "official" })).resolves.toMatchObject({
+				contextWindow: 128_000,
+				maxOutputTokens: 16_384,
+			});
+			await expect(registry.set({ ...haiku, contextMode: "official" })).resolves.toMatchObject({
+				contextWindow: 200_000,
+				maxOutputTokens: 64_000,
+			});
+			const restored = new CustomModelRegistry(options);
+			await restored.load();
+			expect(restored.get(gpt)).toMatchObject({ contextMode: "official", contextWindow: 128_000 });
+			expect(restored.registrations().find((entry) => entry.provider === gpt.provider)?.config.models).toEqual([
+				expect.objectContaining({ id: gpt.id, contextWindow: 128_000, maxTokens: 16_384 }),
+			]);
+			const { apiKey: _key, ...edit } = gpt;
+			await restored.set({ ...edit, contextMode: "recommended-128k" });
+			expect(restored.get(gpt)).toMatchObject({ contextMode: "recommended-128k", contextWindow: 128_000 });
+			await restored.set({ ...edit, contextMode: "manual", contextWindow: 48_000, maxOutputTokens: 6_000 });
+			await registry.load();
+			expect(registry.get(gpt)).toMatchObject({ contextMode: "manual", contextWindow: 48_000, maxOutputTokens: 6_000 });
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not attach official limits to unknown models, protocols or lookalike endpoints", async () => {
+		const registry = new CustomModelRegistry();
+		const official = {
+			...config,
+			contextMode: "official" as const,
+			id: "gpt-4o",
+			baseUrl: "https://api.openai.com/v1",
+		};
+		for (const model of [
+			{ ...official, baseUrl: "https://relay.example/v1" },
+			{ ...official, baseUrl: "https://api.openai.com/v1/other" },
+			{ ...official, api: "anthropic-messages" as const },
+			{ ...official, id: "gpt-4o-alias" },
+		])
+			await expect(registry.set(model)).rejects.toThrow("No official context limits match");
+		expect(registry.list()).toEqual([]);
+		await registry.set({ ...official, baseUrl: config.baseUrl, contextMode: "recommended-64k" });
+		expect(registry.get(official)).toMatchObject({ contextWindow: 65_536, maxOutputTokens: 8_192 });
+	});
+
 	it("allows a slow model test to succeed after the old ten-second deadline", async () => {
 		vi.useFakeTimers();
 		const registry = new CustomModelRegistry();
