@@ -198,7 +198,31 @@ export const CustomModelThinkingOverrideSchema = Type.Union([
 ]);
 export type CustomModelThinkingOverride = Static<typeof CustomModelThinkingOverrideSchema>;
 
+export const ModelContextModeSchema = Type.Union([
+	Type.Literal("official"),
+	Type.Literal("manual"),
+	Type.Literal("recommended-32k"),
+	Type.Literal("recommended-64k"),
+	Type.Literal("recommended-128k"),
+	Type.Literal("recommended-258k"),
+	Type.Literal("recommended-475k"),
+	Type.Literal("recommended-1m"),
+]);
+export type ModelContextMode = Static<typeof ModelContextModeSchema>;
+export type OfficialModelContext = {
+	provider: string;
+	family: string;
+	id: string;
+	name: string;
+	baseUrl: string;
+	apis: readonly CustomModelApi[];
+	contextWindow: number;
+	maxOutputTokens: number;
+};
+export { findOfficialModelContext, recommendedModelContexts, resolveModelContextLimits } from "./model-context.js";
+
 export const CustomModelConfigSchema = StrictObject({
+	contextMode: Type.Optional(ModelContextModeSchema),
 	kind: Type.Optional(CustomModelKindSchema),
 	provider: Id,
 	id: Id,
@@ -216,10 +240,28 @@ export const CustomModelConfigSchema = StrictObject({
 	}),
 	contextWindow: Type.Integer({ minimum: 1 }),
 	maxOutputTokens: Type.Integer({ minimum: 1 }),
+	// Optional preset reference for quick configuration
+	fromPreset: Type.Optional(
+		StrictObject({
+			provider: Type.Union([
+				Type.Literal("anthropic"),
+				Type.Literal("openai"),
+				Type.Literal("google"),
+				Type.Literal("deepseek"),
+				Type.Literal("qwen"),
+				Type.Literal("baichuan"),
+				Type.Literal("zhipu"),
+				Type.Literal("moonshot"),
+			]),
+			id: Type.String(),
+			presetName: Type.String(),
+		})
+	),
 });
 export type CustomModelConfig = Static<typeof CustomModelConfigSchema>;
 
 export const CustomModelSettingsSchema = StrictObject({
+	contextMode: Type.Optional(ModelContextModeSchema),
 	kind: Type.Optional(CustomModelKindSchema),
 	model: ModelRefSchema,
 	name: Type.String({ minLength: 1, maxLength: 500 }),
@@ -399,6 +441,7 @@ export const PromptCacheDiagnosticSchema = StrictObject({
 	parametersDigest: Type.String({ pattern: "^sha256:[a-f0-9]{64}$" }),
 	messageCount: Type.Integer({ minimum: 0 }),
 	sharedPrefixMessages: Type.Integer({ minimum: 0 }),
+	estimatedInputTokens: Type.Optional(Type.Integer({ minimum: 0 })),
 	previousMessageCount: Type.Optional(Type.Integer({ minimum: 0 })),
 	intervalMs: Type.Optional(Type.Integer({ minimum: 0 })),
 });

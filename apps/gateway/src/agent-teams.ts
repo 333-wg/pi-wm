@@ -271,12 +271,27 @@ export class AgentTeamService {
 		const template = options.templateName
 			? this.templates.resolve(parent.session.workspaceId, options.templateName)
 			: undefined;
-		const model = options.model ?? template?.model ?? parent.model;
-		const metadata = this.availableModels?.().find(
+		let model = options.model ?? template?.model ?? parent.model;
+		let metadata = this.availableModels?.().find(
 			(item) => item.model.provider === model.provider && item.model.id === model.id
 		);
-		if (this.availableModels && !metadata?.authenticated)
+
+		// In shared model mode (default model mode), if the inherited model is unavailable,
+		// use the workspace default model instead of blocking the member creation
+		if (!options.model && !template && this.availableModels && !metadata?.authenticated) {
+			// Inherited model is not available, try to use workspace default
+			const defaultModel = this.availableModels()[0]?.model;
+			if (defaultModel) {
+				model = defaultModel;
+				metadata = this.availableModels().find(
+					(item) => item.model.provider === model.provider && item.model.id === model.id
+				);
+			} else {
+				return fail("Agent model is unavailable or not authenticated, and no default model is available");
+			}
+		} else if (this.availableModels && !metadata?.authenticated) {
 			return fail("Agent model is unavailable or not authenticated");
+		}
 		const requestedThinking = options.thinkingLevel ?? template?.thinkingLevel ?? parent.thinkingLevel;
 		const thinkingLevel = metadata ? clampModelThinkingLevel(metadata, requestedThinking) : requestedThinking;
 		const created = await this.runner.createSession({

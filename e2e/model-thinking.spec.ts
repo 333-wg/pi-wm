@@ -34,6 +34,21 @@ test.beforeAll(async () => {
 			socket.send(JSON.stringify({ type: "request", requestId, idempotencyKey: requestId, command }));
 		});
 	try {
+		await request({
+			type: "model.custom.set",
+			config: {
+				provider: "custom-openai-context-test",
+				id: "gpt-4o",
+				name: "GPT context fixture",
+				api: "openai-responses",
+				baseUrl: "https://api.openai.com/v1",
+				apiKey: "unused-test-key",
+				input: ["text"],
+				contextMode: "official",
+				contextWindow: 32_768,
+				maxOutputTokens: 4_096,
+			},
+		});
 		for (const id of [
 			"claude-opus-4-5",
 			"claude-opus-6",
@@ -82,6 +97,60 @@ async function selectModel(page: Page, id: string) {
 	await expect(trigger).toContainText(id);
 	if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
 }
+
+test("edits official context limits and restores saved context modes", async ({ page }, testInfo) => {
+	const errors: string[] = [];
+	page.on("pageerror", (error) => errors.push(error.message));
+	await page.setViewportSize({ width: 1440, height: 900 });
+	const openEditor = async () => {
+		await page.getByRole("button", { name: "设置", exact: true }).click();
+		const dialog = page.getByRole("dialog", { name: "设置" });
+		await dialog.getByRole("navigation", { name: "设置分类" }).getByRole("button", { name: /^模型/ }).click();
+		await dialog
+			.locator(".custom-model-row")
+			.filter({ hasText: "GPT context fixture" })
+			.getByRole("button", { name: "编辑模型" })
+			.click();
+		return dialog.locator(".custom-model-edit");
+	};
+	const editor = await openEditor();
+	const mode = editor.getByLabel("上下文模式");
+	const context = editor.getByLabel("上下文长度");
+	const output = editor.getByLabel("最大输出");
+	await expect(mode.locator('option[value="official"]')).not.toHaveAttribute("disabled", "");
+	await expect(mode).toHaveValue("official");
+	await expect(context).toHaveValue("128000");
+	await expect(output).toHaveValue("16384");
+	await expect(context).not.toBeEditable();
+	await expect(mode.locator("option")).toHaveText([
+		"跟随官方目录",
+		"推荐预设 · 258K",
+		"推荐预设 · 475K",
+		"推荐预设 · 1M",
+		"手动设置",
+	]);
+	await mode.selectOption("recommended-475k");
+	await expect(context).toHaveValue("128000");
+	await expect(output).toHaveValue("16384");
+	await mode.scrollIntoViewIfNeeded();
+	await page.screenshot({ path: testInfo.outputPath("context-mode-desktop.png") });
+	await editor.getByRole("button", { name: "保存修改" }).click();
+	await expect(editor).toHaveCount(0);
+	await page.reload();
+	await openEditor();
+	await expect(mode).toHaveValue("recommended-475k");
+	await mode.selectOption("manual");
+	await context.fill("48000");
+	await output.fill("6000");
+	await editor.getByRole("button", { name: "保存修改" }).click();
+	await expect(editor).toHaveCount(0);
+	await page.reload();
+	await openEditor();
+	await expect(mode).toHaveValue("manual");
+	await expect(context).toHaveValue("48000");
+	await expect(output).toHaveValue("6000");
+	expect(errors).toEqual([]);
+});
 
 test("shows catalog capability modes and only the effective options", async ({ page }) => {
 	await selectModel(page, "claude-opus-4-5");

@@ -1,0 +1,125 @@
+/**
+ * Model Preset Selector Styles
+ */
+
+.model-preset-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  background: var(--bg-secondary, #f5f5f5);
+  border-radius: 8px;
+  margin-bottom: 16px;
+}
+
+.preset-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-weight: 500;
+  font-size: 13px;
+
+  > span {
+    color: var(--text-secondary, #666);
+  }
+}
+
+.preset-select {
+  padding: 8px 12px;
+  border: 1px solid var(--border-color, #ddd);
+  border-radius: 4px;
+  background: var(--bg-primary, #fff);
+  font-size: 13px;
+  color: var(--text-primary, #000);
+  cursor: pointer;
+  transition: border-color 0.2s;
+
+  &:hover {
+    border-color: var(--border-hover, #aaa);
+  }
+
+  &:focus {
+    outline: none;
+    border-color: var(--primary-color, #0066cc);
+    box-shadow: 0 0 0 2px var(--primary-color-alpha, rgba(0, 102, 204, 0.1));
+  }
+
+  option {
+    padding: 4px 8px;
+  }
+}
+
+.preset-preview {
+  padding: 12px;
+  background: var(--bg-tertiary, #fff);
+  border: 1px solid var(--border-color, #ddd);
+  border-radius: 6px;
+  margin-top: 8px;
+
+  > h4 {
+    margin: 0 0 10px 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary, #666);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+}
+
+.preset-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.detail-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  line-height: 1.5;
+
+  .label {
+    color: var(--text-secondary, #666);
+    font-weight: 500;
+  }
+
+  .value {
+    color: var(--text-primary, #000);
+    font-family: 'Courier New', monospace;
+    font-weight: 600;
+  }
+}
+
+.preset-selector-container {
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border-color, #ddd);
+  padding-bottom: 16px;
+}
+
+/* Dark mode support */
+@media (prefers-color-scheme: dark) {
+  .model-preset-selector {
+    background: var(--bg-secondary, #2a2a2a);
+  }
+
+  .preset-select {
+    background: var(--bg-primary, #1e1e1e);
+    color: var(--text-primary, #fff);
+    border-color: var(--border-color, #444);
+
+    &:hover {
+      border-color: var(--border-hover, #666);
+    }
+
+    &:focus {
+      border-color: var(--primary-color, #0066cc);
+      box-shadow: 0 0 0 2px var(--primary-color-alpha, rgba(0, 102, 204, 0.2));
+    }
+  }
+
+  .preset-preview {
+    background: var(--bg-tertiary, #1e1e1e);
+    border-color: var(--border-color, #444);
+  }
+}

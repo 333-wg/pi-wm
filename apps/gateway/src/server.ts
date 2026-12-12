@@ -473,6 +473,14 @@ export class GatewayServer implements AsyncDisposable {
         this.#json(response, 200, { status: 'ok' });
         return;
       }
+      // Model presets endpoint
+      if (request.method === 'GET' && url.pathname === '/api/model-presets') {
+        const [{ ALL_PRESETS }, { officialModelContexts }] = await Promise.all([
+          import('./model-presets/presets.js'), import('@wuming/pi-adapter'),
+        ]);
+        this.#json(response, 200, { presets: ALL_PRESETS, official: officialModelContexts });
+        return;
+      }
       if (!phonePrincipal && !this.#originAllowed(request)) {
         this.#json(response, 403, { error: 'Origin is not allowed' });
         return;

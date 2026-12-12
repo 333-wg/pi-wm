@@ -850,9 +850,15 @@ async function main(): Promise<void> {
 	};
 
 	const store = new SqliteOrchestratorStore(join(dataDir, "wuming.db"));
-	const directoryAttachments = localUserCapabilities ? new DirectoryAttachments(join(dataDir, "directory-attachments")) : undefined;
+	const directoryAttachments = localUserCapabilities
+		? new DirectoryAttachments(join(dataDir, "directory-attachments"))
+		: undefined;
 	const maxArtifactBytes = envPositiveNumber("WUMING_MAX_ARTIFACT_BYTES", 10 * 1024 * 1024);
-	const maxFileAttachmentBytes = fileAttachmentLimit(localUserCapabilities, maxArtifactBytes, process.env.WUMING_MAX_FILE_ATTACHMENT_BYTES);
+	const maxFileAttachmentBytes = fileAttachmentLimit(
+		localUserCapabilities,
+		maxArtifactBytes,
+		process.env.WUMING_MAX_FILE_ATTACHMENT_BYTES
+	);
 	const maxTextArtifactBytes = envPositiveNumber("WUMING_MAX_TEXT_ARTIFACT_BYTES", 2 * 1024 * 1024);
 	const maxVideoArtifactBytes = envPositiveNumber("WUMING_MAX_VIDEO_ARTIFACT_BYTES", 100 * 1024 * 1024);
 	const artifacts = await ArtifactStore.open(join(dataDir, "artifacts.db"), join(dataDir, "artifacts"), {
@@ -1316,7 +1322,7 @@ async function main(): Promise<void> {
 						...createSkillTools(
 							skillManager,
 							snapshot.session.workspaceId,
-							await skillManager.listEnabled(snapshot.session.workspaceId),
+							availableTools.has("skill_list") ? [] : await skillManager.listEnabled(snapshot.session.workspaceId),
 							{ availableTools, ...(mediaModels ? { mediaModels: () => mediaModels.list() } : {}) }
 						)
 					);
@@ -1548,13 +1554,36 @@ async function main(): Promise<void> {
 		...(terminal ? { terminal } : {}),
 		maxArtifactBytes,
 		maxFileAttachmentBytes,
-		...(directoryAttachments ? { directoryAttachments: {
-			attach: async (workspaceId: string, ownerId: string, path?: string) => {
-				const selected = path ?? (desktop ? await desktop.pickProject("directory") : await showLocalProjectPicker("directory")).path;
-				const reference = await directoryAttachments.add(workspaceId, selected);
-				return (await artifacts.create({ workspaceId, ownerId, name: `${reference.name.slice(0, 220)}.directory.json`, suppliedMimeType: "text/x-wuming-directory", content: Buffer.from(JSON.stringify({ type: "local_directory_reference", ...reference, access: "read_only", tool: "directory_read", notice: "Local directory reference, not a ZIP. Use directory_read with directoryId equal to id to list/search/read on demand. No files have been uploaded. References do not grant write or shell permissions." })) })).ref;
-			},
-		} } : {}),
+		...(directoryAttachments
+			? {
+					directoryAttachments: {
+						attach: async (workspaceId: string, ownerId: string, path?: string) => {
+							const selected =
+								path ??
+								(desktop ? await desktop.pickProject("directory") : await showLocalProjectPicker("directory")).path;
+							const reference = await directoryAttachments.add(workspaceId, selected);
+							return (
+								await artifacts.create({
+									workspaceId,
+									ownerId,
+									name: `${reference.name.slice(0, 220)}.directory.json`,
+									suppliedMimeType: "text/x-wuming-directory",
+									content: Buffer.from(
+										JSON.stringify({
+											type: "local_directory_reference",
+											...reference,
+											access: "read_only",
+											tool: "directory_read",
+											notice:
+												"Local directory reference, not a ZIP. Use directory_read with directoryId equal to id to list/search/read on demand. No files have been uploaded. References do not grant write or shell permissions.",
+										})
+									),
+								})
+							).ref;
+						},
+					},
+				}
+			: {}),
 		models,
 		...(customModels ? { customModels } : {}),
 		...(officialAccounts ? { officialAccounts } : {}),

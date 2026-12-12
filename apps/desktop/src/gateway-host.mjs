@@ -26,6 +26,9 @@ export function gatewayEnvironment(parent, options) {
 		WUMING_PROCESS_MODE: "local",
 		WUMING_TERMINAL_MODE: "host",
 		WUMING_PREVIEW_ENABLED: "true",
+		...(parent.WUMING_PI_CACHE_RETENTION === undefined
+			? {}
+			: { WUMING_PI_CACHE_RETENTION: parent.WUMING_PI_CACHE_RETENTION }),
 		...(options.browserDirectory ? { PLAYWRIGHT_BROWSERS_PATH: options.browserDirectory } : {}),
 	};
 }

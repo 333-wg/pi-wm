@@ -13,7 +13,8 @@ import type {
 	ModelMetadata,
 	ModelRef,
 } from "@wuming/protocol";
-import type { PiProviderRegistration } from "@wuming/pi-adapter";
+import { findOfficialModelContext, resolveModelContextLimits } from "@wuming/protocol";
+import { officialModelContexts, type PiProviderRegistration } from "@wuming/pi-adapter";
 import { classifyModel } from "./media-model-discovery.js";
 import {
 	parseModelThinkingDeclaration,
@@ -23,6 +24,7 @@ import {
 	type ModelThinkingDeclaration,
 	type ModelInputDeclaration,
 } from "./model-capabilities.js";
+import { ALL_PRESETS, findPreset, type ModelPreset } from "./model-presets/index.js";
 
 type StoredConfig = Omit<CustomModelConfig, "apiKey"> & { apiKey: string };
 type StoredModel = Omit<StoredConfig, "api" | "baseUrl" | "apiKey">;
@@ -182,6 +184,12 @@ function parseModels(payload: unknown): {
 	};
 }
 
+function contextLimits(config: StoredConfig) {
+	const mode = config.contextMode;
+	const official = findOfficialModelContext(officialModelContexts, config.baseUrl, config.id, config.api);
+	return resolveModelContextLimits(config, mode, official);
+}
+
 function metadata(config: StoredConfig, capabilities: CustomModelCapabilities): ModelMetadata {
 	const serviceUrl = new URL(config.baseUrl);
 	serviceUrl.username = "";
@@ -195,8 +203,7 @@ function metadata(config: StoredConfig, capabilities: CustomModelCapabilities): 
 		thinking: capabilities.thinking,
 		...(capabilities.reasoning ? { thinkingLevels: [...capabilities.thinkingLevels] } : {}),
 		input: capabilities.input,
-		contextWindow: config.contextWindow,
-		maxOutputTokens: config.maxOutputTokens,
+		...contextLimits(config),
 		authenticated: true,
 		custom: true,
 		serviceUrl: serviceUrl.href,
@@ -204,6 +211,7 @@ function metadata(config: StoredConfig, capabilities: CustomModelCapabilities): 
 }
 
 function providerRegistration(config: StoredConfig, capabilities: CustomModelCapabilities): PiProviderRegistration {
+	const limits = contextLimits(config);
 	return {
 		provider: config.provider,
 		config: {
@@ -220,8 +228,8 @@ function providerRegistration(config: StoredConfig, capabilities: CustomModelCap
 					...(capabilities.thinkingLevelMap ? { thinkingLevelMap: capabilities.thinkingLevelMap } : {}),
 					input: capabilities.input,
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: config.contextWindow,
-					maxTokens: config.maxOutputTokens,
+					contextWindow: limits.contextWindow,
+					maxTokens: limits.maxOutputTokens,
 				},
 			],
 		},
@@ -408,8 +416,8 @@ export class CustomModelRegistry {
 			thinkingLevels: [...capabilities.thinkingLevels],
 			...(config.thinkingOverride ? { thinkingOverride: config.thinkingOverride } : {}),
 			input: [...capabilities.input],
-			contextWindow: config.contextWindow,
-			maxOutputTokens: config.maxOutputTokens,
+			...(config.contextMode ? { contextMode: config.contextMode } : {}),
+			...contextLimits(config),
 		};
 	}
 
@@ -476,6 +484,12 @@ export class CustomModelRegistry {
 			apiKey: service.apiKey,
 		};
 		validateStoredConfig(resolved);
+		const official = findOfficialModelContext(officialModelContexts, resolved.baseUrl, resolved.id, resolved.api);
+		if (resolved.contextMode === "official" && !official) {
+			throw new Error("No official context limits match this endpoint, protocol and model ID");
+		}
+		Object.assign(resolved, resolveModelContextLimits(resolved, resolved.contextMode, official));
+		if (resolved.maxOutputTokens > resolved.contextWindow) throw new Error("Max output cannot exceed context length");
 		if (
 			savedService &&
 			suppliedApiKey &&
@@ -717,5 +731,39 @@ export class CustomModelRegistry {
 		const temporary = `${this.#filePath}.${process.pid}.tmp`;
 		await writeFile(temporary, payload, { encoding: "utf8", mode: 0o600 });
 		await rename(temporary, this.#filePath);
+	}
+
+	/**
+	 * 获取所有预设列表
+	 */
+	getPresets(): ModelPreset[] {
+		return [...ALL_PRESETS];
+	}
+
+	/**
+	 * 根据模型 ID 查找预设
+	 */
+	findPreset(modelId: string): ModelPreset | undefined {
+		// Try to find by exact ID match across all presets
+		const normalized = modelId.toLowerCase();
+		return ALL_PRESETS.find((p) => p.id.toLowerCase() === normalized);
+	}
+
+	/**
+	 * 获取所有 provider 列表
+	 */
+	getProviders(): string[] {
+		const providers = new Set<string>();
+		for (const preset of ALL_PRESETS) {
+			providers.add(preset.provider);
+		}
+		return [...providers].sort();
+	}
+
+	/**
+	 * 获取指定 provider 的所有模型预设
+	 */
+	getModelsByProvider(provider: string): ModelPreset[] {
+		return ALL_PRESETS.filter((p: ModelPreset) => p.provider === provider);
 	}
 }
