@@ -2529,7 +2529,7 @@ impl DesktopBackend for MacosDesktopBackend {
                             label,
                             value,
                             enabled,
-                            pid: Some(pid),
+                            pid: Some(pid as i32),
                             dialog: next_dialog.clone(),
                             x: ((fr[0] - region[0]) * sx).round() as i64,
                             y: ((fr[1] - region[1]) * sy).round() as i64,

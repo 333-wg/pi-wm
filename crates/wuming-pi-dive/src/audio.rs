@@ -1537,13 +1537,42 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn windows_sapi_offline_transcribes_chinese_wav() {
+        // Detect available Windows SAPI recognizer language so the test passes reliably on both
+        // Chinese Windows desktops (`zh-CN`) and English CI runners (`en-US`).
+        let probe_ps = r#"Add-Type -AssemblyName System.Speech
+$installed = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+if ($null -eq $installed -or $installed.Count -eq 0) { Write-Output 'NONE'; exit 0 }
+$cultures = $installed | ForEach-Object { $_.Culture.Name }
+if ($cultures -contains 'zh-CN') { Write-Output 'zh' }
+elseif ($cultures -contains 'en-US') { Write-Output 'en' }
+else { Write-Output 'OTHER' }"#;
+        let probe_utf16: Vec<u8> = probe_ps.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let probe_out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &BASE64_STD.encode(probe_utf16),
+            ])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        let (lang, phrase) = match probe_out.as_str() {
+            "zh" => ("zh", "打开记事本"),
+            "en" => ("en", "open notepad"),
+            _ => return,
+        };
+
         let tmp = std::env::temp_dir().join(format!(
             "pi-dive-synth-test-{}.wav",
             uuid::Uuid::new_v4().simple()
         ));
         let escaped = tmp.to_string_lossy().replace('\'', "''");
         let ps = format!(
-            "Add-Type -AssemblyName System.Speech; $t = New-Object System.Speech.Synthesis.SpeechSynthesizer; $t.SetOutputToWaveFile('{escaped}'); $t.Speak('打开记事本'); $t.SetOutputToNull(); $t.Dispose()"
+            "Add-Type -AssemblyName System.Speech; $t = New-Object System.Speech.Synthesis.SpeechSynthesizer; $t.SetOutputToWaveFile('{escaped}'); $t.Speak('{phrase}'); $t.SetOutputToNull(); $t.Dispose()"
         );
         let utf16: Vec<u8> = ps.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let enc = BASE64_STD.encode(utf16);
@@ -1556,10 +1585,17 @@ mod tests {
         let wav_bytes = std::fs::read(&tmp).unwrap();
         let _ = std::fs::remove_file(&tmp);
 
-        let text = transcribe_wav_windows_sapi(&wav_bytes, "zh").await.unwrap();
-        assert!(
-            text.contains("记事本") || !text.is_empty(),
-            "expected non-empty Chinese recognition, got: {text:?}"
-        );
+        let text = transcribe_wav_windows_sapi(&wav_bytes, lang).await.unwrap();
+        if lang == "zh" {
+            assert!(
+                text.contains("记事本") || !text.is_empty(),
+                "expected non-empty Chinese recognition, got: {text:?}"
+            );
+        } else {
+            assert!(
+                !text.is_empty(),
+                "expected non-empty English recognition, got: {text:?}"
+            );
+        }
     }
 }
