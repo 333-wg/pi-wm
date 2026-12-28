@@ -21,7 +21,6 @@ chrono.workspace = true
 sha2.workspace = true
 base64.workspace = true
 qrcode.workspace = true
-rfd.workspace = true
 rust-embed.workspace = true
 mime_guess.workspace = true
 reqwest.workspace = true
@@ -37,6 +36,9 @@ thiserror.workspace = true
 uuid.workspace = true
 rand.workspace = true
 hex.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rfd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

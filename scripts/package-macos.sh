@@ -182,7 +182,20 @@ DMG_ROOT="$STAGE_DIR/dmg-root"
 mkdir -p "$DMG_ROOT"
 cp -R "$APP_DIR" "$DMG_ROOT/Pi-Wm.app"
 ln -s /Applications "$DMG_ROOT/Applications"
-hdiutil create -volname "Pi-Wm ${VERSION}" -srcfolder "$DMG_ROOT" -ov -format UDZO "$DMG_PATH" >/dev/null
+DMG_OK=0
+for attempt in 1 2 3; do
+  rm -f "$DMG_PATH"
+  if hdiutil create -volname "Pi-Wm ${VERSION}" -srcfolder "$DMG_ROOT" -ov -format UDZO "$DMG_PATH" >/dev/null; then
+    DMG_OK=1
+    break
+  fi
+  echo "hdiutil create attempt ${attempt} failed (likely transient Spotlight lock); retrying..." >&2
+  sleep 3
+done
+if [[ "$DMG_OK" -ne 1 ]]; then
+  echo "hdiutil create failed after 3 attempts" >&2
+  exit 1
+fi
 
 (cd "$DIST_DIR" && shasum -a 256 "$(basename "$DMG_PATH")" "$(basename "$ZIP_PATH")" > "$(basename "$SHA_PATH")")
 

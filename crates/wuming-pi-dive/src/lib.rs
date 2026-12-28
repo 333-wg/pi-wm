@@ -53,6 +53,7 @@ pub use safety::{SafetyAction, SafetyGate, SafetyVerdict};
 #[cfg(test)]
 mod integration_tests {
     use super::*;
+    #[cfg(target_os = "windows")]
     use crate::commands::parse_line;
     use serde_json::json;
     use std::sync::Arc;

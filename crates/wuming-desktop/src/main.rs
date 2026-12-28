@@ -768,6 +768,7 @@ fn create_jarvis_host(
     init_w: f64,
     init_h: f64,
 ) -> Result<(Window, WebView), Box<dyn std::error::Error>> {
+    #[allow(unused_mut)]
     let mut jb = WindowBuilder::new()
         .with_title("Pi-Dive J.A.R.V.I.S.")
         .with_inner_size(LogicalSize::new(init_w, init_h))

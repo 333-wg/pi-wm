@@ -57,6 +57,7 @@ pub struct BrowserState {
     pub tabs: Vec<BrowserTabState>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub enum BrowserShortcut {
     FocusAddress,
@@ -75,6 +76,7 @@ pub struct TabEventOutcome {
     pub focus_owner: Option<(String, String)>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub enum BrowserTabEvent {
     TitleChanged {

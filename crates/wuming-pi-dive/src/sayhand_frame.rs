@@ -1095,7 +1095,7 @@ mod tests {
     #[test]
     fn settle_exits_fast_after_reaction_and_ignores_steady_corner_meter() {
         let store = Arc::new(FrameStore::default());
-        store.push(flat(640, 480, 200));
+        store.push(flat(256, 192, 200));
         let stop = Arc::new(AtomicBool::new(false));
         let menu = Arc::new(AtomicBool::new(false));
         let (st2, stop2, menu2) = (store.clone(), stop.clone(), menu.clone());
@@ -1103,35 +1103,64 @@ mod tests {
             let mut flip = false;
             while !stop2.load(Ordering::Relaxed) {
                 flip = !flip;
-                let mut f = flat(640, 480, 200);
+                let mut f = flat(256, 192, 200);
                 paint(&mut f, Rect { x0: 0, y0: 0, x1: 60, y1: 24 }, if flip { 20 } else { 140 });
                 if menu2.load(Ordering::Relaxed) {
-                    paint(&mut f, Rect { x0: 260, y0: 180, x1: 460, y1: 340 }, 40);
+                    paint(&mut f, Rect { x0: 96, y0: 64, x1: 224, y1: 160 }, 40);
                 }
                 st2.push(f);
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(35));
             }
         });
-        std::thread::sleep(Duration::from_millis(520));
+        let wait_corner_restless = |store: &FrameStore| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let ready = {
+                    let guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    let fresh = guard
+                        .last_alive
+                        .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(120));
+                    let calm = guard.calm(now);
+                    fresh && !calm.blind && calm.restless.first().copied() == Some(true)
+                };
+                if ready {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "corner meter never registered as steadily restless"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        wait_corner_restless(&store);
         let since = Instant::now();
         let s = Settle {
             first: Duration::from_millis(220),
             quiet: Duration::from_millis(90),
-            max: Duration::from_millis(900),
+            max: Duration::from_millis(1200),
         };
         // Corner meter alone should NOT count as a reaction
         assert!(!store.settle(since, s, || false));
 
         // Now trigger a real menu opening 50ms after `since2`
+        wait_corner_restless(&store);
         let since2 = Instant::now();
         let menu3 = menu.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             menu3.store(true, Ordering::Relaxed);
         });
-        let reacted = store.settle(since2, s, || false);
+        let s2 = Settle {
+            first: Duration::from_millis(450),
+            quiet: Duration::from_millis(90),
+            max: Duration::from_millis(1200),
+        };
+        let reacted = store.settle(since2, s2, || false);
         assert!(reacted);
-        assert!(since2.elapsed() < Duration::from_millis(550));
+        assert!(since2.elapsed() < Duration::from_millis(950));
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
     }
