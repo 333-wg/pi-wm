@@ -62,8 +62,10 @@ VERSION="$(awk '
 ' "$ROOT_DIR/Cargo.toml")"
 VERSION="${VERSION:-0.2.0}"
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  echo "Building Pi-Wm v${VERSION} for macOS (${TARGET_TRIPLE})..."
+  echo "Building Pi-Wm v${VERSION} for macOS (${TARGET_TRIPLE}, minOS ${MACOSX_DEPLOYMENT_TARGET})..."
   (cd "$ROOT_DIR" && cargo build --release --target "$TARGET_TRIPLE" -p wuming-desktop -p wuming-cli)
 fi
 
@@ -89,6 +91,21 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$DIST_DIR"
 cp "$BIN_DIR/wuming-desktop" "$MACOS_DIR/wuming-desktop"
 cp "$BIN_DIR/wuming" "$MACOS_DIR/wuming"
 chmod +x "$MACOS_DIR/wuming-desktop" "$MACOS_DIR/wuming"
+
+EXPECTED_LIPO_ARCH="x86_64"
+if [[ "$ARCH" == "arm64" ]]; then
+  EXPECTED_LIPO_ARCH="arm64"
+fi
+if command -v lipo >/dev/null 2>&1; then
+  for bin in "$MACOS_DIR/wuming-desktop" "$MACOS_DIR/wuming"; do
+    ACTUAL_ARCHS="$(lipo -archs "$bin")"
+    echo "Verified binary arch ($(basename "$bin")): $ACTUAL_ARCHS"
+    if [[ "$ACTUAL_ARCHS" != *"$EXPECTED_LIPO_ARCH"* ]]; then
+      echo "ERROR: Expected $EXPECTED_LIPO_ARCH in $bin, got $ACTUAL_ARCHS" >&2
+      exit 1
+    fi
+  done
+fi
 
 cp "$ROOT_DIR/README.md" "$RESOURCES_DIR/README.md"
 if [[ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]]; then
@@ -165,6 +182,7 @@ EOF
 # Ad-hoc sign so macOS Gatekeeper / TCC permissions bind consistently to the app bundle
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP_DIR"
+  codesign --verify --deep --strict "$APP_DIR"
 fi
 
 PREFIX="Pi-Wm-${VERSION}-mac-${ARCH}"

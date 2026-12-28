@@ -9,19 +9,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-and-test:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows x64
-            os: windows-latest
-          - name: macOS Apple Silicon (arm64)
-            os: macos-15
-          - name: macOS Intel (x64)
-            os: macos-15-intel
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+  check-windows:
+    name: Windows x64
+    runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -35,4 +25,29 @@ jobs:
         run: cargo check --workspace --all-targets
 
       - name: Run workspace tests
+        run: cargo test --workspace --no-fail-fast
+
+  check-macos:
+    name: macOS (x64 & arm64)
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x64 + arm64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace targets (x86_64-apple-darwin)
+        run: cargo check --workspace --all-targets --target x86_64-apple-darwin
+
+      - name: Check workspace targets (aarch64-apple-darwin)
+        run: cargo check --workspace --all-targets --target aarch64-apple-darwin
+
+      - name: Run workspace tests (macOS)
         run: cargo test --workspace --no-fail-fast

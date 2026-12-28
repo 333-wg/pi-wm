@@ -69,14 +69,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-15-intel
             arch: arm64
             target: aarch64-apple-darwin
+            run_tests: false
           - runner: macos-15-intel
             arch: x64
             target: x86_64-apple-darwin
+            run_tests: true
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v4
 
@@ -88,6 +92,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests
+        if: matrix.run_tests
         run: cargo test --workspace --no-fail-fast
 
       - name: Build & package macOS DMG, ZIP and SHA-256
