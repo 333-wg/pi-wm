@@ -1,0 +1,44 @@
+[package]
+name = "wuming-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wuming-protocol.workspace = true
+wuming-store.workspace = true
+wuming-sandbox.workspace = true
+wuming-pi-dive.workspace = true
+wuming-context.workspace = true
+wuming-skills.workspace = true
+wuming-mcp.workspace = true
+wuming-eval.workspace = true
+wuming-ai.workspace = true
+wuming-orchestrator.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+base64.workspace = true
+qrcode.workspace = true
+rfd.workspace = true
+rust-embed.workspace = true
+mime_guess.workspace = true
+reqwest.workspace = true
+walkdir.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+tokio.workspace = true
+futures.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+rand.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true

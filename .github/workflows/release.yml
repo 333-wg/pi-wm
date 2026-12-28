@@ -1,0 +1,175 @@
+name: Release (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0). Leave empty to only build artifacts without creating a GitHub Release."
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: "Create the GitHub Release as a draft"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Build Windows release binaries
+        run: cargo build --release -p wuming-desktop -p wuming-cli
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis --no-progress -y
+          }
+
+      - name: Package Windows installer, portable ZIP and SHA-256
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/package-release.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/Pi-Wm-*-Setup-x64.exe
+            dist/Pi-Wm-*-windows-x64-portable.zip
+            dist/Pi-Wm-*-windows-x64.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    name: Build macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            arch: x64
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Build & package macOS DMG, ZIP and SHA-256
+        run: |
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh --arch "${{ matrix.arch }}" --target "${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: |
+            dist/Pi-Wm-*-mac-${{ matrix.arch }}.dmg
+            dist/Pi-Wm-*-mac-${{ matrix.arch }}.zip
+            dist/Pi-Wm-*-mac-${{ matrix.arch }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Verify SHA-256 checksums
+        working-directory: release-artifacts
+        run: |
+          set -euo pipefail
+          for f in *.sha256; do
+            echo "Verifying $f..."
+            sha256sum --check "$f"
+          done
+          ls -lh
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+          IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+        run: |
+          set -euo pipefail
+          sed 's/^          //' > release-notes.md <<'EOF'
+          ## Pi-Wm 纯 Rust 原生版（Windows & macOS）
+
+          零 Node.js、零 Electron、零 Python，单文件开箱即用的本地优先 AI 工作台。
+
+          ### 下载说明
+          - **Windows (x64)**：下载 `Pi-Wm-*-Setup-x64.exe`（标准安装包）或 `Pi-Wm-*-windows-x64-portable.zip`（免安装便携版）。
+          - **macOS Apple Silicon (M1/M2/M3/M4)**：下载 `Pi-Wm-*-mac-arm64.dmg`（或 `.zip`）。
+          - **macOS Intel**：下载 `Pi-Wm-*-mac-x64.dmg`（或 `.zip`）。
+
+          ### 首次打开提示（未代码签名开源构建）
+          - **Windows**：如遇 Microsoft Defender SmartScreen 提示，点击「更多信息」→「仍要运行」即可；也可对照 `.sha256` 校验文件完整性。
+          - **macOS**：将 `Pi-Wm.app` 拖入「应用程序」后，如提示“无法验证开发者”或“已损坏”，请在终端执行：
+            ```bash
+            xattr -cr /Applications/Pi-Wm.app
+            ```
+            然后正常打开。使用 Pi-Dive 看屏与语音功能时，按系统提示在「系统设置 → 隐私与安全性」中开启 **屏幕录制 / 辅助功能 / 麦克风** 权限即可。
+
+          ### 当前版本已知说明
+          - 0.2.0 起全面切换为 **100% 纯 Rust 原生内核**，安装包体积大幅缩小，原 Electron 历史代码已归档至 `legacy-electron` 分支。
+          - 数据独立保存在用户目录 `~/.wuming-rust`，与旧版完全隔离，不会清空原有聊天记录。
+          - 当前纯 Rust 版暂未启用应用内自动更新，升级请下载新版本覆盖安装。
+          - Pi-Dive 屏幕画板指引浮层当前完整支持 Windows，macOS 原生画板浮层将在后续版本补齐。
+          EOF
+
+          DRAFT_FLAG=""
+          if [[ "$IS_DRAFT" == "true" ]]; then
+            DRAFT_FLAG="--draft"
+          fi
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-artifacts/* --clobber
+          else
+            gh release create "$TAG_NAME" release-artifacts/* \
+              --title "Pi-Wm ${TAG_NAME} (Rust)" \
+              --notes-file release-notes.md \
+              $DRAFT_FLAG
+          fi

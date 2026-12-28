@@ -1,0 +1,27 @@
+[package]
+name = "wuming-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wuming"
+path = "src/main.rs"
+
+[dependencies]
+wuming-protocol.workspace = true
+wuming-store.workspace = true
+wuming-sandbox.workspace = true
+wuming-pi-dive.workspace = true
+wuming-eval.workspace = true
+wuming-ai.workspace = true
+wuming-orchestrator.workspace = true
+wuming-gateway.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dunce.workspace = true

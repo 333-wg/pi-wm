@@ -1,0 +1,19 @@
+[package]
+name = "wuming-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wuming-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

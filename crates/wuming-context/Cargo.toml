@@ -1,0 +1,18 @@
+[package]
+name = "wuming-context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wuming-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+dunce.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

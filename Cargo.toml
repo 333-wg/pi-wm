@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wuming-protocol",
+    "crates/wuming-store",
+    "crates/wuming-sandbox",
+    "crates/wuming-pi-dive",
+    "crates/wuming-context",
+    "crates/wuming-skills",
+    "crates/wuming-mcp",
+    "crates/wuming-eval",
+    "crates/wuming-ai",
+    "crates/wuming-orchestrator",
+    "crates/wuming-gateway",
+    "crates/wuming-desktop",
+    "crates/wuming-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+wuming-protocol = { path = "crates/wuming-protocol" }
+wuming-store = { path = "crates/wuming-store" }
+wuming-sandbox = { path = "crates/wuming-sandbox" }
+wuming-pi-dive = { path = "crates/wuming-pi-dive" }
+wuming-context = { path = "crates/wuming-context" }
+wuming-skills = { path = "crates/wuming-skills" }
+wuming-mcp = { path = "crates/wuming-mcp" }
+wuming-eval = { path = "crates/wuming-eval" }
+wuming-ai = { path = "crates/wuming-ai" }
+wuming-orchestrator = { path = "crates/wuming-orchestrator" }
+wuming-gateway = { path = "crates/wuming-gateway" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures = "0.3"
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+aes-gcm = "0.10"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive", "env"] }
+walkdir = "2"
+regex = "1"
+tempfile = "3"
+dunce = "1"
+portable-pty = "0.8"
+url = "2"
+serde_yaml = "0.9"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+qrcode = "0.14"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rust-embed = "8"
+mime_guess = "2"
+tao = "0.32"
+wry = { version = "0.50", features = ["devtools"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

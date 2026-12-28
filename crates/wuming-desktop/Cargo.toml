@@ -1,0 +1,46 @@
+[package]
+name = "wuming-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wuming-desktop"
+path = "src/main.rs"
+
+[dependencies]
+wuming-store.workspace = true
+wuming-orchestrator.workspace = true
+wuming-gateway.workspace = true
+axum.workspace = true
+tao.workspace = true
+wry.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.36"
+windows-core = "0.60"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString"] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSEvent",
+    "NSMenu",
+    "NSMenuItem",
+    "NSWindow",
+] }
+objc2-web-kit = { version = "0.3", features = [
+    "WKWebView",
+    "WKNavigation",
+    "objc2-core-foundation",
+] }

@@ -1,0 +1,28 @@
+[package]
+name = "wuming-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wuming-protocol.workspace = true
+wuming-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+thiserror.workspace = true
+walkdir.workspace = true
+regex.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+dunce.workspace = true
+portable-pty.workspace = true
+reqwest.workspace = true
+url.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+base64.workspace = true
+futures.workspace = true
+tokio-tungstenite.workspace = true
