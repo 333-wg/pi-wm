@@ -17,6 +17,8 @@
 </p>
 
 <p>
+  <a href="https://wuming-official.pages.dev/"><strong>产品官网</strong></a>
+  &nbsp;·&nbsp;
   <a href="#立即下载"><strong>立即下载</strong></a>
   &nbsp;·&nbsp;
   <a href="#核心亮点">核心亮点</a>
@@ -75,26 +77,26 @@
 <table>
   <tr>
     <td align="center" valign="top" width="50%">
-      <a href="docs/images/workbench.png"><img src="docs/images/workbench.png" alt="Pi-Wm 主工作台" width="520" /></a>
+      <a href="docs/images/workbench.png"><img src="docs/images/workbench.png" alt="Pi-Wm v0.2.0 主工作台" width="520" /></a>
       <br /><strong>主工作台</strong>
-      <br /><sub>多模型对话、项目文件、终端与内置工具一屏协同</sub>
+      <br /><sub>多模型对话、代码修改、运行诊断、用量趋势与思考控制一屏协同</sub>
     </td>
     <td align="center" valign="top" width="50%">
       <a href="docs/images/agent-teams.png"><img src="docs/images/agent-teams.png" alt="Agent Teams 协作画布" width="520" /></a>
       <br /><strong>Agent Teams 协作画布</strong>
-      <br /><sub>成员角色分工、任务依赖泳道与实时通信流</sub>
+      <br /><sub>负责人调度、分阶段任务依赖泳道、成员分工与实时动态</sub>
     </td>
   </tr>
   <tr>
     <td align="center" valign="top" width="50%">
-      <a href="docs/images/login.jpg"><img src="docs/images/login.jpg" alt="Pi-Wm 欢迎页" width="520" /></a>
-      <br /><strong>简洁欢迎页</strong>
-      <br /><sub>轻盈克制的视觉设计，快速进入个人工作空间</sub>
+      <a href="docs/images/pi-dive.png"><img src="docs/images/pi-dive.png" alt="Pi-Dive 语音与看屏桌面代理及贾维斯悬浮球" width="520" /></a>
+      <br /><strong>Pi-Dive 语音看屏与贾维斯悬浮球</strong>
+      <br /><sub>双端原生看屏操控、双击 Esc 急停护栏、真人语音与悬浮球随行</sub>
     </td>
     <td align="center" valign="top" width="50%">
-      <a href="docs/images/appearance-settings.png"><img src="docs/images/appearance-settings.png" alt="主题与外观偏好设置" width="520" /></a>
-      <br /><strong>8 套深浅主题与偏好</strong>
-      <br /><sub>支持浅色 / 深色 / 跟随系统，自由定制字体与排版</sub>
+      <a href="docs/images/appearance-settings.png"><img src="docs/images/appearance-settings.png" alt="主题、壁纸与外观偏好设置" width="520" /></a>
+      <br /><strong>8 套深浅主题、壁纸与规则记忆</strong>
+      <br /><sub>支持浅色 / 深色 / 跟随系统、自定义壁纸氛围与个人规则记忆</sub>
     </td>
   </tr>
 </table>
@@ -147,7 +149,7 @@
 | 内置分屏预览浏览器 | ✅ 完整支持 | ✅ 支持（含前进后退 / 缩放 / 手机视图） |
 | Pi-Dive 看屏、隐私涂黑、语音与操控 | ✅ 原生（DXGI/WGC + UIA） | ✅ 原生（CoreGraphics + AX） |
 | Pi-Dive 屏幕画板指引浮层（画圈 / 箭头） | ✅ 原生支持 | 🚧 规划中（自检明确标识） |
-| 应用内自动更新 | 🚧 规划中（请从 Releases 更新） | 🚧 规划中（请从 Releases 更新） |
+| 应用内自动更新 | ✅ 原生支持（GitHub Releases + SHA-256 校验） | ✅ 原生支持（GitHub Releases + SHA-256 校验） |
 
 ---
 
