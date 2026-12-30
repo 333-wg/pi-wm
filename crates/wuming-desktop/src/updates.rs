@@ -80,6 +80,8 @@ pub struct DesktopUpdateState {
     pub last_checked_at: Option<i64>,
     pub auto_check: bool,
     pub deferred_until: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_version: Option<String>,
     pub progress: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transferred: Option<u64>,
@@ -106,6 +108,8 @@ struct UpdatePreferences {
     auto_check: bool,
     #[serde(default)]
     deferred_until: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skipped_version: Option<String>,
 }
 
 fn default_auto_check() -> bool {
@@ -117,6 +121,7 @@ impl Default for UpdatePreferences {
         Self {
             auto_check: true,
             deferred_until: 0,
+            skipped_version: None,
         }
     }
 }
@@ -1234,6 +1239,7 @@ impl DesktopUpdater {
             last_checked_at: None,
             auto_check: prefs.auto_check,
             deferred_until: prefs.deferred_until,
+            skipped_version: prefs.skipped_version,
             progress: 0.0,
             transferred: None,
             total: None,
@@ -1337,7 +1343,7 @@ impl DesktopUpdater {
         snapshot
     }
 
-    /// Start periodic background auto-checks (20s after launch, then every 6 hours)
+    /// Start periodic background auto-checks (3s after launch, then every 6 hours)
     /// when updates are enabled and `auto_check` is on.
     pub fn spawn_background_scheduler(&self, shutdown: CancellationToken) {
         let snap = self.snapshot();
@@ -1348,7 +1354,7 @@ impl DesktopUpdater {
         tokio::spawn(async move {
             tokio::select! {
                 _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_secs(20)) => {}
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
             }
             loop {
                 let s = updater.snapshot();
@@ -1378,6 +1384,7 @@ impl DesktopUpdater {
             "download" => Ok(self.start_download()),
             "cancel" => Ok(self.cancel_download()),
             "defer" => self.set_deferred(),
+            "skip" => self.set_skipped_version(),
             "auto-check" => {
                 let enabled = value.ok_or_else(|| "Invalid preference".to_string())?;
                 self.set_auto_check(enabled)
@@ -1407,11 +1414,38 @@ impl DesktopUpdater {
             UpdatePreferences {
                 auto_check: guard.state.auto_check,
                 deferred_until: until,
+                skipped_version: guard.state.skipped_version.clone(),
             }
         };
         save_preferences(&self.prefs_path, &prefs)?;
         Ok(self.mutate_and_emit(|inner| {
             inner.state.deferred_until = until;
+        }))
+    }
+
+    fn set_skipped_version(&self) -> Result<DesktopUpdateState, String> {
+        let (target_version, prefs) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let target = guard
+                .state
+                .next_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned);
+            let next_skipped = target.clone().or_else(|| guard.state.skipped_version.clone());
+            (
+                next_skipped.clone(),
+                UpdatePreferences {
+                    auto_check: guard.state.auto_check,
+                    deferred_until: guard.state.deferred_until,
+                    skipped_version: next_skipped,
+                },
+            )
+        };
+        save_preferences(&self.prefs_path, &prefs)?;
+        Ok(self.mutate_and_emit(|inner| {
+            inner.state.skipped_version = target_version;
         }))
     }
 
@@ -1424,6 +1458,7 @@ impl DesktopUpdater {
             UpdatePreferences {
                 auto_check,
                 deferred_until: guard.state.deferred_until,
+                skipped_version: guard.state.skipped_version.clone(),
             }
         };
         save_preferences(&self.prefs_path, &prefs)?;
@@ -1782,7 +1817,7 @@ impl DesktopUpdater {
     }
 
     pub fn start_download(&self) -> DesktopUpdateState {
-        let (candidate, token, snap) = {
+        let (candidate, token, snap, cleared_skip) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.state.status == "disabled" || guard.op != ActiveOp::None {
                 return guard.state.clone();
@@ -1808,10 +1843,24 @@ impl DesktopUpdater {
             guard.state.transferred = Some(0);
             guard.state.total = (candidate.asset_size > 0).then_some(candidate.asset_size);
             guard.state.bytes_per_second = Some(0.0);
+            let cleared_skip = if guard.state.skipped_version.as_deref() == Some(candidate.version.as_str()) {
+                guard.state.skipped_version = None;
+                Some(UpdatePreferences {
+                    auto_check: guard.state.auto_check,
+                    deferred_until: guard.state.deferred_until,
+                    skipped_version: None,
+                })
+            } else {
+                None
+            };
             guard.state.revision += 1;
             let snap = guard.state.clone();
-            (candidate, cancel, snap)
+            (candidate, cancel, snap, cleared_skip)
         };
+
+        if let Some(prefs) = cleared_skip {
+            let _ = save_preferences(&self.prefs_path, &prefs);
+        }
 
         (self.on_state)(snap.clone());
 
@@ -2825,5 +2874,88 @@ mod tests {
         }
         assert_eq!(cur.status, "ready");
         assert_eq!(cur.progress, 100.0);
+    }
+
+    #[tokio::test]
+    async fn skip_version_persists_across_restarts_and_clears_on_download() {
+        let payload = b"skip-test-binary".to_vec();
+        let sha = hex::encode(Sha256::digest(&payload));
+        let manifest = format!("{sha}  Pi-Wm-0.2.2-Setup-x64.exe\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_json = base.clone();
+        let payload_len = payload.len();
+
+        let router = Router::new()
+            .route(
+                "/repos/333-wg/pi-wm/releases/latest",
+                get(move || {
+                    let b = base_json.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "tag_name": "v0.2.2",
+                            "draft": false,
+                            "prerelease": false,
+                            "body": "### Highlights\n- Startup modal",
+                            "assets": [
+                                {
+                                    "name": "Pi-Wm-0.2.2-Setup-x64.exe",
+                                    "size": payload_len,
+                                    "browser_download_url": format!("{b}/dl/setup.exe")
+                                },
+                                {
+                                    "name": "Pi-Wm-0.2.2-windows-x64.sha256",
+                                    "size": manifest.len(),
+                                    "browser_download_url": format!("{b}/dl/sha")
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route("/dl/setup.exe", get(move || {
+                let p = payload.clone();
+                async move { p }
+            }))
+            .route("/dl/sha", get(move || {
+                let m = format!("{sha}  Pi-Wm-0.2.2-Setup-x64.exe\n");
+                async move { m }
+            }));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let updater = make_test_updater(
+            tmp.path(),
+            base.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let checked = updater.dispatch("check", None).await.unwrap();
+        assert_eq!(checked.status, "available");
+        assert_eq!(checked.next_version.as_deref(), Some("0.2.2"));
+        assert!(checked.skipped_version.is_none());
+
+        let skipped = updater.dispatch("skip", None).await.unwrap();
+        assert_eq!(skipped.skipped_version.as_deref(), Some("0.2.2"));
+
+        // Reloading from disk preserves skipped_version
+        let reloaded = make_test_updater(
+            tmp.path(),
+            base,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(reloaded.snapshot().skipped_version.as_deref(), Some("0.2.2"));
+
+        // Starting a manual download clears skipped_version
+        let _ = reloaded.dispatch("check", None).await.unwrap();
+        let dl = reloaded.dispatch("download", None).await.unwrap();
+        assert!(dl.skipped_version.is_none());
     }
 }
