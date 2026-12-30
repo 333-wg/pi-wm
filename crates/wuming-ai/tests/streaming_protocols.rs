@@ -1669,3 +1669,192 @@ async fn unrelated_400_errors_never_permanently_blacklist_prompt_caching() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn openai_stream_retries_after_mid_stream_body_decode_disconnect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = attempts.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let count = attempts_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                if count == 0 {
+                    // Send a partial chunked SSE frame (so reasoning delta IS emitted),
+                    // then abruptly close the TCP stream without sending the terminating `0\r\n\r\n`.
+                    // This reliably produces reqwest::Error Kind::Decode ("error decoding response body").
+                    let chunk = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"半截思考\"}}]}\n\n";
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n",
+                        chunk.len(),
+                        chunk
+                    );
+                    let _ = socket.write_all(raw.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    drop(socket);
+                } else {
+                    let body = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"重试成功\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(raw.as_bytes()).await;
+                    let _ = socket.flush().await;
+                }
+            });
+        }
+    });
+
+    let client = AiClient::new();
+    let model = ModelProfile {
+        id: "m-retry".into(),
+        name: "mock-unstable".into(),
+        provider: ProviderKind::OpenAiCompatible,
+        base_url: format!("http://{addr}/v1"),
+        model_id: "gpt-test".into(),
+        context_window: 128_000,
+        max_output_tokens: 1024,
+        has_api_key: true,
+        is_default: false,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let req = CompletionRequest {
+        model,
+        api_key: Some("sk-test".into()),
+        official_auth: None,
+        system_prompt: "sys".into(),
+        messages: vec![ChatMessage::User { content: "hi".into() }],
+        tools: vec![],
+        thinking_level: ThinkingLevel::Medium,
+        temperature: None,
+        session_id: None,
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let resp = client
+        .complete_stream(&req, tx, CancellationToken::new())
+        .await
+        .expect("mid-stream decode disconnect should retry and succeed");
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(resp.text, "重试成功");
+
+    let mut saw_partial_reasoning = false;
+    let mut saw_retrying = false;
+    let mut retrying_err = String::new();
+    while let Ok(delta) = rx.try_recv() {
+        match delta {
+            StreamDelta::Reasoning(r) if r == "半截思考" => saw_partial_reasoning = true,
+            StreamDelta::Retrying {
+                attempt,
+                next_attempt,
+                error,
+                ..
+            } => {
+                assert_eq!(attempt, 1);
+                assert_eq!(next_attempt, 2);
+                saw_retrying = true;
+                retrying_err = error;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_partial_reasoning, "first attempt should have emitted partial reasoning");
+    assert!(saw_retrying, "client must emit StreamDelta::Retrying to reset partial UI draft");
+    assert!(
+        retrying_err.contains("error decoding response body") && retrying_err.contains("("),
+        "formatted reqwest error should preserve underlying cause, got: {retrying_err}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn openai_json_content_type_falls_back_to_sse_and_retries_empty_body() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_clone = attempts.clone();
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let count = attempts_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if count == 0 {
+                    return Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(""))
+                        .unwrap();
+                }
+                // Mislabelled content-type: application/json with actual SSE payload
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"兼容回退成功\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = AiClient::new();
+    let model = ModelProfile {
+        id: "m-fallback".into(),
+        name: "mock-json-sse".into(),
+        provider: ProviderKind::OpenAiCompatible,
+        base_url: format!("http://{addr}/v1"),
+        model_id: "gpt-test".into(),
+        context_window: 128_000,
+        max_output_tokens: 1024,
+        has_api_key: true,
+        is_default: false,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let req = CompletionRequest {
+        model,
+        api_key: Some("sk-test".into()),
+        official_auth: None,
+        system_prompt: "sys".into(),
+        messages: vec![ChatMessage::User { content: "hi".into() }],
+        tools: vec![],
+        thinking_level: ThinkingLevel::Off,
+        temperature: None,
+        session_id: None,
+    };
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let resp = client
+        .complete_stream(&req, tx, CancellationToken::new())
+        .await
+        .expect("empty JSON body should retry and mislabelled SSE should parse cleanly");
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(resp.text, "兼容回退成功");
+
+    server.abort();
+}

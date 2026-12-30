@@ -326,6 +326,8 @@ pub struct SessionRecord {
     pub thinking_level: ThinkingLevel,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tool_call_id: Option<String>,
     #[serde(default)]
     pub depth: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1454,6 +1456,16 @@ pub enum SessionEvent {
         run_id: String,
         delta: String,
     },
+    Retrying {
+        session_id: String,
+        run_id: String,
+        attempt: usize,
+        next_attempt: usize,
+        max_attempts: usize,
+        delay_ms: u64,
+        failure_kind: String,
+        error: String,
+    },
     ToolCallStarted {
         session_id: String,
         run_id: String,
@@ -1510,6 +1522,27 @@ pub enum SessionEvent {
         session_id: String,
         title: String,
     },
+    WaitingForSubagents {
+        session_id: String,
+        run_id: String,
+        active_count: usize,
+        subagents: Vec<WaitingSubagentSummary>,
+    },
+    SubagentStatusChanged {
+        parent_session_id: String,
+        child_session_id: String,
+        name: String,
+        /// "queued" | "running" | "awaiting_approval" | "completed" | "failed" | "cancelled"
+        status: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingSubagentSummary {
+    pub id: String,
+    pub name: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

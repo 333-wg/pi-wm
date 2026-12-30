@@ -2,6 +2,7 @@ mod crypto;
 mod extended;
 pub mod session_title;
 
+pub use extended::ChildSessionOptions;
 pub use session_title::{
     extract_clean_prompt_excerpt, is_default_session_title, sanitize_ai_session_title,
     suggest_fallback_session_title, DEFAULT_SESSION_TITLE,
@@ -726,6 +727,7 @@ impl Store {
             approval_policy,
             thinking_level: ThinkingLevel::Off,
             parent_session_id: None,
+            source_tool_call_id: None,
             depth: 0,
             budget_usd: None,
             spent_usd: 0.0,
@@ -767,7 +769,7 @@ impl Store {
             "SELECT id, workspace_id, title, model_profile_id, sandbox_policy, approval_policy,
                     revision, archived, total_input_tokens, total_output_tokens, created_at, updated_at,
                     thinking_level, parent_session_id, depth, budget_usd, spent_usd,
-                    total_cache_read_tokens, total_cache_write_tokens
+                    total_cache_read_tokens, total_cache_write_tokens, source_tool_call_id
              FROM sessions WHERE id = ?1",
             params![id],
             row_to_session,
@@ -786,7 +788,7 @@ impl Store {
         let base = "SELECT id, workspace_id, title, model_profile_id, sandbox_policy, approval_policy,
                            revision, archived, total_input_tokens, total_output_tokens, created_at, updated_at,
                            thinking_level, parent_session_id, depth, budget_usd, spent_usd,
-                           total_cache_read_tokens, total_cache_write_tokens
+                           total_cache_read_tokens, total_cache_write_tokens, source_tool_call_id
                     FROM sessions";
         match (workspace_id, include_archived) {
             (Some(ws), true) => {
@@ -1675,6 +1677,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         approval_policy: ApprovalPolicy::parse(&approval_str).unwrap_or_default(),
         thinking_level: ThinkingLevel::parse(&thinking_str).unwrap_or_default(),
         parent_session_id: row.get(13)?,
+        source_tool_call_id: row.get(19).unwrap_or(None),
         depth: row.get::<_, i64>(14)? as u32,
         budget_usd: row.get(15)?,
         spent_usd: row.get(16)?,

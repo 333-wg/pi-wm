@@ -1,5 +1,4 @@
 use chrono::Utc;
-use futures::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -501,18 +500,12 @@ pub async fn complete_stream(
         });
     }
 
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if content_type.contains("application/json") && !content_type.contains("text/event-stream") {
-        let json_body: Value = response.json().await?;
-        return parse_non_stream_anthropic(&json_body, req, is_claude_oauth, delta_tx, body);
-    }
-
-    let mut stream = response.bytes_stream();
+    let mut stream = match crate::classify_success_response(response).await? {
+        crate::ResponsePayload::Json(json_body) => {
+            return parse_non_stream_anthropic(&json_body, req, is_claude_oauth, delta_tx, body);
+        }
+        crate::ResponsePayload::Sse(stream) => stream,
+    };
     let mut line_buf = SseLineBuffer::new();
     let mut full_text = String::new();
     let mut blocks: BTreeMap<usize, PartialBlock> = BTreeMap::new();
@@ -524,7 +517,7 @@ pub async fn complete_stream(
     loop {
         let next_chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(AiError::Cancelled),
-            item = stream.next() => item,
+            item = stream.next_chunk() => item,
         };
         let (lines, eof) = match next_chunk {
             Some(chunk_res) => (line_buf.push_and_drain(&chunk_res?), false),

@@ -21,7 +21,7 @@ use futures::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,15 @@ use crate::phone::PhoneAccessManager;
 /// Binary file upload routes override this with streaming limits (512 MB artifacts / 1 GB project files).
 const MAX_GATEWAY_BODY_BYTES: usize = 32 * 1024 * 1024;
 
+#[derive(Default)]
+pub struct TurnDrainCoordinator {
+    /// Sessions that currently have a single active turn/queue drain loop running.
+    pub active_sessions: HashSet<String>,
+    /// Sessions explicitly stopped via `turn.abort` so remaining queued follow-ups
+    /// pause instead of auto-starting after cancellation.
+    pub stop_requested: HashSet<String>,
+}
+
 #[derive(Clone)]
 pub struct GatewayState {
     pub orchestrator: Orchestrator,
@@ -51,6 +60,8 @@ pub struct GatewayState {
     pub bind_port: u16,
     /// Shared across WebSocket reconnects so `terminal.attach` rebinds to live PTY sessions.
     pub client_terminals: Arc<Mutex<HashMap<String, String>>>,
+    /// Serializes per-session turn/follow-up queue draining and user-initiated aborts.
+    pub turn_drains: Arc<Mutex<TurnDrainCoordinator>>,
 }
 
 impl GatewayState {
@@ -65,7 +76,16 @@ impl GatewayState {
             phone: PhoneAccessManager::with_store_path(phone_store_path),
             bind_port,
             client_terminals: Arc::new(Mutex::new(HashMap::new())),
+            turn_drains: Arc::new(Mutex::new(TurnDrainCoordinator::default())),
         }
+    }
+
+    pub fn is_turn_drain_active(&self, session_id: &str) -> bool {
+        self.turn_drains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_sessions
+            .contains(session_id)
     }
 }
 

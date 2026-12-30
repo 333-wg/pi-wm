@@ -410,6 +410,17 @@ pub fn summarize_tool_call(tool_name: &str, args: &Value) -> String {
     }
 }
 
+async fn run_cancellable<T>(
+    cancel: &CancellationToken,
+    fut: impl std::future::Future<Output = Result<T, SandboxError>>,
+) -> Result<T, SandboxError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(SandboxError::Cancelled),
+        res = fut => res,
+    }
+}
+
 pub async fn execute_tool(
     guard: &WorkspaceGuard,
     store: Option<(&Store, &str)>,
@@ -417,6 +428,9 @@ pub async fn execute_tool(
     args: &Value,
     cancel: CancellationToken,
 ) -> Result<ToolExecutionOutput, SandboxError> {
+    if cancel.is_cancelled() {
+        return Err(SandboxError::Cancelled);
+    }
     check_sandbox_allowed(tool_name, guard.policy())?;
 
     let raw_output = match tool_name {
@@ -427,7 +441,7 @@ pub async fn execute_tool(
         "search_files" => exec_search_files(guard, args)?,
         "run_command" => exec_run_command(guard, args, cancel).await?,
         "git_status" => {
-            let status = git::git_status(guard.root()).await?;
+            let status = run_cancellable(&cancel, git::git_status(guard.root())).await?;
             ToolExecutionOutput {
                 content: serde_json::to_string_pretty(&status).unwrap_or_default(),
                 is_error: false,
@@ -437,7 +451,7 @@ pub async fn execute_tool(
         "git_diff" => {
             let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
             let path = args.get("path").and_then(Value::as_str);
-            let diff = git::git_diff(guard.root(), staged, path).await?;
+            let diff = run_cancellable(&cancel, git::git_diff(guard.root(), staged, path)).await?;
             ToolExecutionOutput {
                 content: if diff.trim().is_empty() {
                     "(no diff)".into()
@@ -453,7 +467,7 @@ pub async fn execute_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| SandboxError::InvalidArgs("missing required 'url'".into()))?;
-            let body = web::safe_web_fetch(url).await?;
+            let body = run_cancellable(&cancel, web::safe_web_fetch(url)).await?;
             ToolExecutionOutput {
                 content: body,
                 is_error: false,
@@ -469,7 +483,7 @@ pub async fn execute_tool(
                 .get("max_results")
                 .and_then(Value::as_u64)
                 .unwrap_or(5) as usize;
-            let body = web::web_search(query, max_results).await?;
+            let body = run_cancellable(&cancel, web::web_search(query, max_results)).await?;
             ToolExecutionOutput {
                 content: body,
                 is_error: false,
@@ -485,7 +499,7 @@ pub async fn execute_tool(
                 .get("screenshot")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let snap = browser::inspect_page_cdp(url, capture).await?;
+            let snap = run_cancellable(&cancel, browser::inspect_page_cdp(url, capture)).await?;
             let mut art_id = None;
             if let (Some(png), Some((st, ws_id))) = (snap.screenshot_png, store) {
                 if let Ok(meta) = st.save_artifact(ws_id, "browser-screenshot.png", "image/png", &png) {
@@ -1050,6 +1064,8 @@ fn decode_command_output(bytes: &[u8]) -> String {
 }
 
 const MAX_COMMAND_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
+const POST_EXIT_PIPE_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+const POST_EXIT_PIPE_MAX_DRAIN: Duration = Duration::from_secs(3);
 
 fn kill_process_tree(pid: Option<u32>) {
     let Some(pid) = pid else {
@@ -1090,32 +1106,95 @@ fn kill_process_tree(pid: Option<u32>) {
     }
 }
 
-async fn read_pipe_bounded<R>(pipe: Option<R>) -> (Vec<u8>, bool)
+async fn kill_process_tree_async(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || kill_process_tree(Some(pid))),
+    )
+    .await;
+}
+
+async fn read_pipe_bounded<R>(
+    pipe: Option<R>,
+    cancel: CancellationToken,
+    child_exited: CancellationToken,
+) -> (Vec<u8>, bool, bool)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt;
     let Some(mut reader) = pipe else {
-        return (Vec::new(), false);
+        return (Vec::new(), false, false);
     };
     let mut buf = Vec::new();
     let mut truncated = false;
+    let mut kept_open_after_exit = false;
     let mut chunk = [0u8; 8192];
+
+    // Phase 1: read while the direct shell process is running.
     loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let remaining = (MAX_COMMAND_CAPTURE_BYTES as usize).saturating_sub(buf.len());
-                if remaining > 0 {
-                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return (buf, truncated, false),
+            read_res = reader.read(&mut chunk) => {
+                match read_res {
+                    Ok(0) | Err(_) => return (buf, truncated, false),
+                    Ok(n) => {
+                        let remaining = (MAX_COMMAND_CAPTURE_BYTES as usize).saturating_sub(buf.len());
+                        if remaining > 0 {
+                            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                        if n > remaining {
+                            truncated = true;
+                        }
+                    }
                 }
-                if n > remaining {
-                    truncated = true;
+            }
+            _ = child_exited.cancelled() => {
+                break;
+            }
+        }
+    }
+
+    // Phase 2: direct shell exited; drain buffered pipe data with bounded idle & total
+    // deadlines so detached background children inheriting stdout/stderr can never hang
+    // `run_command` or block cancellation.
+    let deadline = tokio::time::Instant::now() + POST_EXIT_PIPE_MAX_DRAIN;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            kept_open_after_exit = true;
+            break;
+        }
+        let wait = (deadline - now).min(POST_EXIT_PIPE_IDLE_TIMEOUT);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return (buf, truncated, false),
+            res = tokio::time::timeout(wait, reader.read(&mut chunk)) => {
+                match res {
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    Ok(Ok(n)) => {
+                        let remaining = (MAX_COMMAND_CAPTURE_BYTES as usize).saturating_sub(buf.len());
+                        if remaining > 0 {
+                            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                        if n > remaining {
+                            truncated = true;
+                        }
+                    }
+                    Err(_) => {
+                        kept_open_after_exit = true;
+                        break;
+                    }
                 }
             }
         }
     }
-    (buf, truncated)
+
+    (buf, truncated, kept_open_after_exit)
 }
 
 async fn exec_run_command(
@@ -1200,12 +1279,22 @@ async fn exec_run_command(
     let pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(read_pipe_bounded(stdout_pipe));
-    let stderr_task = tokio::spawn(read_pipe_bounded(stderr_pipe));
+    let child_exited = CancellationToken::new();
+    let stdout_task = tokio::spawn(read_pipe_bounded(
+        stdout_pipe,
+        cancel.clone(),
+        child_exited.clone(),
+    ));
+    let stderr_task = tokio::spawn(read_pipe_bounded(
+        stderr_pipe,
+        cancel.clone(),
+        child_exited.clone(),
+    ));
 
     let wait_status = tokio::select! {
+        biased;
         _ = cancel.cancelled() => {
-            kill_process_tree(pid);
+            kill_process_tree_async(pid).await;
             let _ = child.kill().await;
             stdout_task.abort();
             stderr_task.abort();
@@ -1215,7 +1304,7 @@ async fn exec_run_command(
             match res {
                 Ok(inner) => inner?,
                 Err(_) => {
-                    kill_process_tree(pid);
+                    kill_process_tree_async(pid).await;
                     let _ = child.kill().await;
                     stdout_task.abort();
                     stderr_task.abort();
@@ -1225,8 +1314,21 @@ async fn exec_run_command(
         }
     };
 
-    let (stdout_bytes, stdout_trunc) = stdout_task.await.unwrap_or_default();
-    let (stderr_bytes, stderr_trunc) = stderr_task.await.unwrap_or_default();
+    child_exited.cancel();
+    let stdout_abort = stdout_task.abort_handle();
+    let stderr_abort = stderr_task.abort_handle();
+    let (stdout_joined, stderr_joined) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            stdout_abort.abort();
+            stderr_abort.abort();
+            return Err(SandboxError::Cancelled);
+        }
+        joined = async { tokio::join!(stdout_task, stderr_task) } => joined,
+    };
+
+    let (stdout_bytes, stdout_trunc, stdout_kept_open) = stdout_joined.unwrap_or_default();
+    let (stderr_bytes, stderr_trunc, stderr_kept_open) = stderr_joined.unwrap_or_default();
 
     let exit_code = wait_status.code().unwrap_or(-1);
     let stdout = decode_command_output(&stdout_bytes);
@@ -1252,6 +1354,11 @@ async fn exec_run_command(
         if !combined.ends_with('\n') {
             combined.push('\n');
         }
+    }
+    if stdout_kept_open || stderr_kept_open {
+        combined.push_str(
+            "[Note: command exited, but a detached/background child process kept stdout/stderr open; stopped waiting for pipe EOF.]\n",
+        );
     }
 
     Ok(ToolExecutionOutput {
@@ -1521,5 +1628,93 @@ mod tests {
         assert!(!sb.is_empty());
         tm.resize(&info.id, 100, 30).unwrap();
         assert!(tm.close(&info.id));
+    }
+
+    #[tokio::test]
+    async fn run_command_does_not_hang_when_detached_child_inherits_pipes() {
+        let ws = tempdir().unwrap();
+        let guard = WorkspaceGuard::new(ws.path(), SandboxPolicy::WorkspaceWrite).unwrap();
+        let cancel = CancellationToken::new();
+
+        #[cfg(windows)]
+        let command = r#"
+$p = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile","-Command","Start-Sleep -Seconds 15" -WindowStyle Hidden -PassThru
+Write-Output "STARTED_BG:$($p.Id)"
+"#;
+        #[cfg(not(windows))]
+        let command = r#"sleep 15 & echo "STARTED_BG:$!""#;
+
+        let started = std::time::Instant::now();
+        let out = execute_tool(
+            &guard,
+            None,
+            "run_command",
+            &json!({ "command": command, "timeout_secs": 30 }),
+            cancel,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        // Clean up the spawned sleeper process if still alive so the test leaves no orphan.
+        if let Some(pid_line) = out.content.lines().find(|l| l.contains("STARTED_BG:")) {
+            if let Some(pid_str) = pid_line.split("STARTED_BG:").nth(1) {
+                if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                    kill_process_tree(Some(pid));
+                }
+            }
+        }
+
+        assert!(!out.is_error, "unexpected error output: {}", out.content);
+        assert!(
+            out.content.contains("STARTED_BG:"),
+            "expected preserved stdout before pipe drain cutoff, got: {}",
+            out.content
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "command hung waiting on inherited pipe EOF for {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn run_command_cancels_promptly_while_running() {
+        let ws = tempdir().unwrap();
+        let guard = WorkspaceGuard::new(ws.path(), SandboxPolicy::WorkspaceWrite).unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel_trigger.cancel();
+        });
+
+        #[cfg(windows)]
+        let command = "Start-Sleep -Seconds 25";
+        #[cfg(not(windows))]
+        let command = "sleep 25";
+
+        let started = std::time::Instant::now();
+        let res = execute_tool(
+            &guard,
+            None,
+            "run_command",
+            &json!({ "command": command, "timeout_secs": 30 }),
+            cancel,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(res, Err(SandboxError::Cancelled)),
+            "expected Cancelled, got {:?}",
+            res
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "cancellation took too long: {:?}",
+            elapsed
+        );
     }
 }

@@ -44,7 +44,8 @@ pub async fn git_status(workspace_root: &Path) -> Result<GitStatusSummary, Sandb
     let mut check_cmd = Command::new("git");
     crate::hide_console_window(&mut check_cmd)
         .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(workspace_root);
+        .current_dir(workspace_root)
+        .kill_on_drop(true);
     let check = check_cmd.output().await;
 
     let Ok(out) = check else {
@@ -70,7 +71,8 @@ pub async fn git_status(workspace_root: &Path) -> Result<GitStatusSummary, Sandb
     let mut status_cmd = Command::new("git");
     crate::hide_console_window(&mut status_cmd)
         .args(["status", "--porcelain=v1", "-b"])
-        .current_dir(workspace_root);
+        .current_dir(workspace_root)
+        .kill_on_drop(true);
     let status_out = status_cmd.output().await?;
 
     let text = String::from_utf8_lossy(&status_out.stdout);
@@ -151,7 +153,8 @@ pub async fn git_diff(
     let mut diff_cmd = Command::new("git");
     crate::hide_console_window(&mut diff_cmd)
         .args(&args)
-        .current_dir(workspace_root);
+        .current_dir(workspace_root)
+        .kill_on_drop(true);
     let out = diff_cmd.output().await?;
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }

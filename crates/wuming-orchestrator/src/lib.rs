@@ -3,15 +3,17 @@ pub mod teams;
 pub mod workflows;
 
 pub use official::OfficialAccountManager;
+pub use workflows::SubagentLaunchOptions;
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wuming_ai::{
@@ -191,6 +193,52 @@ pub enum OrchestratorError {
     EmptyPrompt,
 }
 
+static NEXT_CANCEL_TOKEN_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ActiveCancelGuard {
+    cancels: Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>,
+    session_id: String,
+    token_id: u64,
+    released: bool,
+}
+
+impl ActiveCancelGuard {
+    fn register(
+        cancels: Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>,
+        session_id: String,
+        token: CancellationToken,
+    ) -> Self {
+        let token_id = NEXT_CANCEL_TOKEN_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut map = cancels.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(session_id.clone(), (token_id, token));
+        }
+        Self {
+            cancels,
+            session_id,
+            token_id,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut map = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(map.get(&self.session_id), Some((id, _)) if *id == self.token_id) {
+            map.remove(&self.session_id);
+        }
+    }
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[derive(Clone)]
 pub struct Orchestrator {
     pub(crate) store: Store,
@@ -202,7 +250,8 @@ pub struct Orchestrator {
     pi_dive: wuming_pi_dive::PiDiveRuntime,
     event_tx: broadcast::Sender<SessionEvent>,
     session_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
-    active_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    active_cancels: Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>,
+    pub(crate) bg_subagents: Arc<Mutex<HashMap<String, workflows::BgSubagentRuntimeEntry>>>,
     pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     cache_observers: Arc<Mutex<HashMap<String, PromptCacheObserver>>>,
     max_tool_rounds_override: Option<usize>,
@@ -234,6 +283,7 @@ impl Orchestrator {
             event_tx,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            bg_subagents: Arc::new(Mutex::new(HashMap::new())),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             cache_observers: Arc::new(Mutex::new(HashMap::new())),
             max_tool_rounds_override: None,
@@ -458,8 +508,14 @@ impl Orchestrator {
     /// and flush the SQLite WAL file before process exit.
     pub fn shutdown(&self) {
         {
+            let bg = self.bg_subagents.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in bg.values() {
+                entry.cancel.cancel();
+            }
+        }
+        {
             let cancels = self.active_cancels.lock().unwrap_or_else(|e| e.into_inner());
-            for token in cancels.values() {
+            for (_, token) in cancels.values() {
                 token.cancel();
             }
         }
@@ -490,7 +546,28 @@ impl Orchestrator {
     }
 
     pub fn is_session_active(&self, session_id: &str) -> bool {
-        self.active_cancels.lock().unwrap().contains_key(session_id)
+        self.active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(session_id)
+    }
+
+    pub fn bg_subagent_status(&self, session_id: &str) -> Option<&'static str> {
+        self.bg_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .map(|e| e.status.as_str())
+    }
+
+    pub fn cancel_bg_subagent(&self, session_id: &str) -> bool {
+        let map = self.bg_subagents.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(session_id) {
+            entry.cancel.cancel();
+            true
+        } else {
+            false
+        }
     }
 
     /// Snapshot live activity across all sessions and workspaces so desktop auto-update
@@ -528,8 +605,8 @@ impl Orchestrator {
     }
 
     pub fn cancel_session_run(&self, session_id: &str) -> bool {
-        let map = self.active_cancels.lock().unwrap();
-        if let Some(token) = map.get(session_id) {
+        let map = self.active_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, token)) = map.get(session_id) {
             token.cancel();
             true
         } else {
@@ -539,10 +616,26 @@ impl Orchestrator {
 
     pub fn list_background_tasks(&self, session_id: &str) -> Vec<Value> {
         let mut tasks = Vec::new();
-        let active = self.active_cancels.lock().unwrap();
+        let mut seen: HashSet<String> = HashSet::new();
+        {
+            let bg = self.bg_subagents.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in bg.values() {
+                if entry.parent_session_id == session_id {
+                    seen.insert(entry.child_session_id.clone());
+                    tasks.push(json!({
+                        "id": entry.child_session_id,
+                        "kind": "subagent",
+                        "label": entry.name,
+                        "status": entry.status.as_str(),
+                        "startedAt": entry.started_at
+                    }));
+                }
+            }
+        }
+        let active = self.active_cancels.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(children) = self.store.list_child_sessions(session_id) {
             for c in children {
-                if active.contains_key(&c.id) {
+                if !seen.contains(&c.id) && active.contains_key(&c.id) {
                     tasks.push(json!({
                         "id": c.id,
                         "kind": "subagent",
@@ -695,8 +788,18 @@ impl Orchestrator {
                 .await;
         }
 
-        let (model, api_key, mut official_auth) =
-            self.resolve_session_execution_model(&session).await?;
+        let cancel = CancellationToken::new();
+        let mut cancel_guard = ActiveCancelGuard::register(
+            self.active_cancels.clone(),
+            session.id.clone(),
+            cancel.clone(),
+        );
+
+        let (model, api_key, mut official_auth) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(OrchestratorError::Ai(AiError::Cancelled)),
+            res = self.resolve_session_execution_model(&session) => res?,
+        };
         let ws_guard = WorkspaceGuard::new(&workspace.root_path, session.sandbox_policy)?;
 
         // Load any attached image artifacts as base64 multimodal blocks (check metadata size first to avoid OOM)
@@ -798,12 +901,6 @@ impl Orchestrator {
             turn_image_cache.insert(current_user_item_id.clone(), attached_images);
         }
 
-        let cancel = CancellationToken::new();
-        {
-            let mut cancels = self.active_cancels.lock().unwrap();
-            cancels.insert(session.id.clone(), cancel.clone());
-        }
-
         let _ = self.event_tx.send(SessionEvent::RunStarted {
             session_id: session.id.clone(),
             run_id: run.id.clone(),
@@ -850,11 +947,25 @@ impl Orchestrator {
         let mut loop_detector = ToolLoopDetector::default();
         let mut wrapup_request: Option<WrapupKind> = None;
         let mut last_observed_seq: i64 = current_user_item.seq.saturating_sub(1);
+        let mut bg_subagent_hub = workflows::TurnSubagentHub::new(&cancel);
 
         for round in 0..max_tool_rounds {
             if cancel.is_cancelled() {
                 final_status = RunStatus::Cancelled;
                 break;
+            }
+
+            // Deliver any background subagent reports that completed while the main agent
+            // was busy with local work so the next model call picks them up seamlessly.
+            let pre_round_reports = bg_subagent_hub.try_drain_completed();
+            if !pre_round_reports.is_empty() {
+                let _ = self.persist_bg_subagent_reports(
+                    &session.id,
+                    &run.id,
+                    &mut bg_subagent_hub,
+                    pre_round_reports,
+                )?;
+                loop_detector.reset();
             }
 
             let transcript = self.store.list_transcript(&session.id)?;
@@ -1002,6 +1113,33 @@ impl Orchestrator {
                                 delta: d,
                             }
                         }
+                        StreamDelta::Retrying {
+                            attempt,
+                            next_attempt,
+                            max_attempts,
+                            delay_ms,
+                            failure_kind,
+                            error,
+                        } => {
+                            team_runtime_clone.set_activity(
+                                &sid_clone,
+                                "retrying",
+                                format!("网络波动，正在自动重试（{next_attempt}/{max_attempts}）"),
+                                None,
+                                None,
+                                None,
+                            );
+                            SessionEvent::Retrying {
+                                session_id: sid_clone.clone(),
+                                run_id: rid_clone.clone(),
+                                attempt,
+                                next_attempt,
+                                max_attempts,
+                                delay_ms,
+                                failure_kind,
+                                error,
+                            }
+                        }
                     };
                     let _ = event_tx_clone.send(evt);
                 }
@@ -1077,11 +1215,7 @@ impl Orchestrator {
                     let msg = err.to_string();
                     final_status = RunStatus::Failed;
                     final_error = Some(msg.clone());
-                    let hint = if official_auth.is_some() {
-                        "请检查「设置 -> 官方直登」中的账号授权状态、账号余额或网络连接；如授权已失效请退出后重新登录。"
-                    } else {
-                        "请检查设置中的模型 API Key、接口地址和协议类型（OpenAI Completions / Responses / Anthropic）。"
-                    };
+                    let hint = friendly_model_error_hint(&err, official_auth.is_some());
                     let _ = self.store.append_transcript_item(NewTranscriptItem {
                         session_id: session.id.clone(),
                         run_id: Some(run.id.clone()),
@@ -1118,6 +1252,106 @@ impl Orchestrator {
             let is_pause_turn = resp.finish_reason == "pause_turn";
 
             if resp.tool_calls.is_empty() {
+                // Drain any background subagent reports that arrived while streaming this reply.
+                let just_finished = bg_subagent_hub.try_drain_completed();
+                let newly_delivered = if !just_finished.is_empty() {
+                    self.persist_bg_subagent_reports(
+                        &session.id,
+                        &run.id,
+                        &mut bg_subagent_hub,
+                        just_finished,
+                    )?
+                } else {
+                    0
+                };
+
+                if newly_delivered > 0 || bg_subagent_hub.has_pending() {
+                    if !resp.text.trim().is_empty() || resp.reasoning.is_some() {
+                        let assistant_item = self.store.append_transcript_item(NewTranscriptItem {
+                            session_id: session.id.clone(),
+                            run_id: Some(run.id.clone()),
+                            role: TranscriptRole::Assistant,
+                            content: resp.text.clone(),
+                            prompt_context: None,
+                            reasoning: resp.reasoning.clone(),
+                            reasoning_signature: resp.reasoning_signature.clone(),
+                            tool_calls: vec![],
+                            tool_call_id: None,
+                            tool_name: None,
+                            is_error: false,
+                            artifact_id: None,
+                        })?;
+                        last_observed_seq = assistant_item.seq;
+                    }
+                    consecutive_empty_responses = 0;
+
+                    if newly_delivered > 0 && round + 1 < max_tool_rounds {
+                        loop_detector.reset();
+                        continue;
+                    }
+
+                    if bg_subagent_hub.has_pending() {
+                        if round + 1 >= max_tool_rounds {
+                            final_status = RunStatus::Failed;
+                            final_error =
+                                Some(format!("reached maximum tool rounds ({max_tool_rounds})"));
+                            wrapup_request = Some(WrapupKind::MaxToolRounds {
+                                max_rounds: max_tool_rounds,
+                                skipped_tools: bg_subagent_hub.pending_count(),
+                            });
+                            break;
+                        }
+                        let waiting_list = bg_subagent_hub.pending_summaries(self);
+                        let active_count = waiting_list.len();
+                        let names_preview = waiting_list
+                            .iter()
+                            .map(|s| s.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        self.team_runtime.set_activity(
+                            &session.id,
+                            "waiting_subagents",
+                            format!("正在等待 {active_count} 个后台子助手完成（{names_preview}）"),
+                            None,
+                            Some("subagent_spawn".into()),
+                            None,
+                        );
+                        let _ = self.event_tx.send(SessionEvent::WaitingForSubagents {
+                            session_id: session.id.clone(),
+                            run_id: run.id.clone(),
+                            active_count,
+                            subagents: waiting_list,
+                        });
+
+                        let woke_batch = bg_subagent_hub.wait_for_next_batch(&cancel).await;
+                        let _ = self.event_tx.send(SessionEvent::WaitingForSubagents {
+                            session_id: session.id.clone(),
+                            run_id: run.id.clone(),
+                            active_count: 0,
+                            subagents: vec![],
+                        });
+
+                        match woke_batch {
+                            Some(batch) if !batch.is_empty() => {
+                                self.persist_bg_subagent_reports(
+                                    &session.id,
+                                    &run.id,
+                                    &mut bg_subagent_hub,
+                                    batch,
+                                )?;
+                                loop_detector.reset();
+                                continue;
+                            }
+                            _ => {
+                                if cancel.is_cancelled() {
+                                    final_status = RunStatus::Cancelled;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if is_pause_turn
                     && pause_turn_continuations < MAX_PAUSE_TURN_CONTINUATIONS
                     && !cancel.is_cancelled()
@@ -1255,12 +1489,137 @@ impl Orchestrator {
                     skipped_tools: resp.tool_calls.len(),
                 });
             } else {
-                for tc in &resp.tool_calls {
+                let mut tc_idx = 0usize;
+                while tc_idx < resp.tool_calls.len() {
                     if cancel.is_cancelled() {
                         final_status = RunStatus::Cancelled;
                         abort_reason = Some("工具执行已取消，未返回结果。".into());
                         break;
                     }
+
+                    // Execute consecutive synchronous `subagent_spawn` calls (explicit `background: false`)
+                    // concurrently (bounded to 4 at a time), splitting if two calls target the same
+                    // `resume_session_id` to prevent concurrent writes.
+                    let is_sync_subagent = |tc: &wuming_protocol::ToolCallSpec| {
+                        tc.name == "subagent_spawn"
+                            && tc
+                                .arguments
+                                .get("background")
+                                .and_then(Value::as_bool)
+                                == Some(false)
+                    };
+                    if is_sync_subagent(&resp.tool_calls[tc_idx])
+                        && tc_idx + 1 < resp.tool_calls.len()
+                        && is_sync_subagent(&resp.tool_calls[tc_idx + 1])
+                    {
+                        let mut batch_end = tc_idx;
+                        let mut seen_resumes: HashSet<String> = HashSet::new();
+                        while batch_end < resp.tool_calls.len()
+                            && is_sync_subagent(&resp.tool_calls[batch_end])
+                        {
+                            if let Some(rid) = resp.tool_calls[batch_end]
+                                .arguments
+                                .get("resume_session_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if !seen_resumes.insert(rid.to_string()) {
+                                    break;
+                                }
+                            }
+                            batch_end += 1;
+                        }
+                        if batch_end - tc_idx >= 2 {
+                            let batch = &resp.tool_calls[tc_idx..batch_end];
+                            self.team_runtime.set_activity(
+                                &session.id,
+                                "tool",
+                                format!("正在并行执行 {} 个子任务", batch.len()),
+                                None,
+                                Some("subagent_spawn".into()),
+                                None,
+                            );
+                            for item in batch {
+                                let _ = self.event_tx.send(SessionEvent::ToolCallStarted {
+                                    session_id: session.id.clone(),
+                                    run_id: run.id.clone(),
+                                    tool_call_id: item.id.clone(),
+                                    tool_name: item.name.clone(),
+                                    arguments: item.arguments.clone(),
+                                });
+                            }
+
+                            let sem = Arc::new(Semaphore::new(4));
+                            let mut join_set = tokio::task::JoinSet::new();
+                            for (offset, item) in batch.iter().enumerate() {
+                                let orch = self.clone();
+                                let sid = session.id.clone();
+                                let tc_id = item.id.clone();
+                                let args = item.arguments.clone();
+                                let tok = cancel.clone();
+                                let permit_sem = sem.clone();
+                                join_set.spawn(async move {
+                                    let _permit = tokio::select! {
+                                        biased;
+                                        _ = tok.cancelled() => {
+                                            return (offset, "子助手执行已取消。".to_string(), true);
+                                        }
+                                        p = permit_sem.acquire_owned() => match p {
+                                            Ok(p) => p,
+                                            Err(_) => return (offset, "并发调度器已关闭。".to_string(), true),
+                                        }
+                                    };
+                                    let (text, is_err) = orch
+                                        .execute_subagent_spawn_tool(&sid, &tc_id, &args, tok)
+                                        .await;
+                                    (offset, text, is_err)
+                                });
+                            }
+
+                            let mut ordered: Vec<Option<(String, bool)>> = vec![None; batch.len()];
+                            while let Some(res) = join_set.join_next().await {
+                                if let Ok((offset, text, is_err)) = res {
+                                    if offset < ordered.len() {
+                                        ordered[offset] = Some((text, is_err));
+                                    }
+                                }
+                            }
+
+                            for (offset, item) in batch.iter().enumerate() {
+                                let (out_text, is_err) = ordered[offset]
+                                    .take()
+                                    .unwrap_or_else(|| ("子助手任务意外中止。".to_string(), true));
+                                self.record_tool_result(
+                                    &session.id,
+                                    &run.id,
+                                    &item.id,
+                                    &item.name,
+                                    &out_text,
+                                    is_err,
+                                    None,
+                                )?;
+                                recorded_tool_call_ids.insert(item.id.clone());
+                                round_outcomes.push((
+                                    item.name.clone(),
+                                    item.arguments.clone(),
+                                    is_err,
+                                    out_text,
+                                ));
+                            }
+
+                            tc_idx = batch_end;
+                            if cancel.is_cancelled() {
+                                final_status = RunStatus::Cancelled;
+                                abort_reason = Some("工具执行已取消，未返回结果。".into());
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+
+                    let tc = &resp.tool_calls[tc_idx];
+                    tc_idx += 1;
 
                     self.team_runtime
                         .set_tool_activity(&session.id, &tc.name, &tc.arguments);
@@ -1271,6 +1630,41 @@ impl Orchestrator {
                         tool_name: tc.name.clone(),
                         arguments: tc.arguments.clone(),
                     });
+
+                    // Default asynchronous `subagent_spawn` (unless explicitly `background: false`):
+                    // spawns in background and returns immediately so the parent can continue
+                    // independent work and receive results via inbox / silent wakeup.
+                    if tc.name == "subagent_spawn"
+                        && tc
+                            .arguments
+                            .get("background")
+                            .and_then(Value::as_bool)
+                            != Some(false)
+                    {
+                        let (out_text, is_err) = bg_subagent_hub.dispatch(
+                            self,
+                            &session.id,
+                            &tc.id,
+                            &tc.arguments,
+                        );
+                        self.record_tool_result(
+                            &session.id,
+                            &run.id,
+                            &tc.id,
+                            &tc.name,
+                            &out_text,
+                            is_err,
+                            None,
+                        )?;
+                        recorded_tool_call_ids.insert(tc.id.clone());
+                        round_outcomes.push((
+                            tc.name.clone(),
+                            tc.arguments.clone(),
+                            is_err,
+                            out_text,
+                        ));
+                        continue;
+                    }
 
                     // Check user autonomy permissions & optional approval gate for self-modification tools
                     if let Some(denial_msg) = self.check_autonomy_permission(
@@ -1385,10 +1779,23 @@ impl Orchestrator {
                     }
 
                     // Handle orchestrator meta-tools and Agent Team tools directly
-                    if let Some((out_text, is_err)) = self
-                        .try_execute_meta_tool(&session.id, &tc.id, ws_path, &tc.name, &tc.arguments)
-                        .await
-                    {
+                    let meta_outcome = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            final_status = RunStatus::Cancelled;
+                            abort_reason = Some("工具执行已取消，未返回结果。".into());
+                            break;
+                        }
+                        res = self.try_execute_meta_tool_with_cancel(
+                            &session.id,
+                            &tc.id,
+                            ws_path,
+                            &tc.name,
+                            &tc.arguments,
+                            cancel.clone(),
+                        ) => res,
+                    };
+                    if let Some((out_text, is_err)) = meta_outcome {
                         self.record_tool_result(
                             &session.id,
                             &run.id,
@@ -1786,6 +2193,23 @@ impl Orchestrator {
                                     run_id: rid_clone.clone(),
                                     delta: d,
                                 },
+                                StreamDelta::Retrying {
+                                    attempt,
+                                    next_attempt,
+                                    max_attempts,
+                                    delay_ms,
+                                    failure_kind,
+                                    error,
+                                } => SessionEvent::Retrying {
+                                    session_id: sid_clone.clone(),
+                                    run_id: rid_clone.clone(),
+                                    attempt,
+                                    next_attempt,
+                                    max_attempts,
+                                    delay_ms,
+                                    failure_kind,
+                                    error,
+                                },
                             };
                             let _ = event_tx_clone.send(evt);
                         }
@@ -1895,10 +2319,10 @@ impl Orchestrator {
             }
         }
 
-        {
-            let mut cancels = self.active_cancels.lock().unwrap();
-            cancels.remove(&session.id);
-        }
+        // Dropping the hub cancels any remaining background subagents when the turn exits early.
+        drop(bg_subagent_hub);
+
+        cancel_guard.release();
 
         self.store.finish_run(
             &run.id,
@@ -2179,9 +2603,37 @@ impl Orchestrator {
             .collect();
         tools.extend(meta_tool_definitions());
         tools.extend(pi_dive_tool_definitions());
-        tools.extend(teams::team_tool_definitions());
         if let Some((_, member)) = team_ctx {
+            let team_tools: Vec<AiToolDefinition> = teams::team_tool_definitions()
+                .into_iter()
+                .filter(|t| {
+                    if !member.lead
+                        && matches!(
+                            t.name.as_str(),
+                            "TeamCreate" | "Agent" | "TaskCreate" | "TeamFinish"
+                        )
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            tools.extend(team_tools);
+            tools.retain(|t| t.name != "subagent_spawn");
             tools = teams::filter_team_tools(tools, member.template.as_ref());
+        } else {
+            if session.depth == 0 {
+                // Outside an active team, only expose team-launch discovery/creation tools so the
+                // model never mistakenly calls team-only member tools like `Agent` or `TaskCreate`.
+                tools.extend(
+                    teams::team_tool_definitions()
+                        .into_iter()
+                        .filter(|t| matches!(t.name.as_str(), "TeamCreate" | "AgentTemplates")),
+                );
+            }
+            if session.depth >= 3 {
+                tools.retain(|t| t.name != "subagent_spawn");
+            }
         }
         let tools = stabilize_tool_definitions(tools);
 
@@ -2476,6 +2928,7 @@ impl Orchestrator {
         }
     }
 
+    #[cfg(test)]
     async fn try_execute_meta_tool(
         &self,
         session_id: &str,
@@ -2483,6 +2936,26 @@ impl Orchestrator {
         ws_path: &Path,
         tool_name: &str,
         args: &Value,
+    ) -> Option<(String, bool)> {
+        self.try_execute_meta_tool_with_cancel(
+            session_id,
+            tool_call_id,
+            ws_path,
+            tool_name,
+            args,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn try_execute_meta_tool_with_cancel(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        ws_path: &Path,
+        tool_name: &str,
+        args: &Value,
+        cancel: CancellationToken,
     ) -> Option<(String, bool)> {
         if let Some(res) = self.try_execute_team_tool(session_id, tool_call_id, tool_name, args) {
             return Some(res);
@@ -3192,14 +3665,10 @@ impl Orchestrator {
                 }
             }
             "subagent_spawn" => {
-                let name = args.get("name").and_then(Value::as_str).unwrap_or("子助手");
-                let task = args.get("task").and_then(Value::as_str).unwrap_or("");
-                match self.spawn_subagent(session_id, name, task, None).await {
-                    Ok((cid, _, summary)) => {
-                        Some((format!("子助手 {cid} 完成：\n{summary}"), false))
-                    }
-                    Err(e) => Some((e.to_string(), true)),
-                }
+                let (text, is_err) = self
+                    .execute_subagent_spawn_tool(session_id, tool_call_id, args, cancel)
+                    .await;
+                Some((text, is_err))
             }
             "directory_read" => {
                 let dir_id = args.get("directoryId").and_then(Value::as_str).unwrap_or("");
@@ -3230,7 +3699,7 @@ impl Orchestrator {
                             "grep" => json!({ "path": rel_path, "pattern": pattern }),
                             _ => json!({ "path": rel_path, "max_depth": 2 }),
                         };
-                        match execute_tool(&guard, None, tool_name, &tool_args, CancellationToken::new()).await {
+                        match execute_tool(&guard, None, tool_name, &tool_args, cancel).await {
                             Ok(o) => Some((o.content, o.is_error)),
                             Err(e) => Some((e.to_string(), true)),
                         }
@@ -3293,6 +3762,160 @@ impl Orchestrator {
                 }
             }
             _ => None,
+        }
+    }
+
+    fn persist_bg_subagent_reports(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        hub: &mut workflows::TurnSubagentHub,
+        reports: Vec<workflows::BackgroundSubagentReport>,
+    ) -> Result<usize, OrchestratorError> {
+        let mut count = 0usize;
+        for report in reports {
+            hub.mark_completed(&report.child_session_id);
+            let seq = hub.next_report_seq();
+            let tool_call_id = format!("subagent:report:{}:{seq}", report.child_session_id);
+            let is_error = report.status != RunStatus::Completed;
+            let status_str = match report.status {
+                RunStatus::Completed => "completed",
+                RunStatus::Cancelled | RunStatus::Interrupted => "cancelled",
+                _ => "failed",
+            };
+            let content = match report.status {
+                RunStatus::Completed => format!(
+                    "[后台子助手完成] {} ({})\n{}",
+                    report.name, report.child_session_id, report.summary
+                ),
+                RunStatus::Cancelled | RunStatus::Interrupted => format!(
+                    "[后台子助手已取消] {} ({})\n{}",
+                    report.name, report.child_session_id, report.summary
+                ),
+                _ => format!(
+                    "[后台子助手失败] {} ({})\n{}\n\n提示：如需接着完成剩余工作，可再次调用 subagent_spawn 并传入 resume_session_id=\"{}\"。",
+                    report.name, report.child_session_id, report.summary, report.child_session_id
+                ),
+            };
+            let meta = json!({
+                "name": report.name,
+                "sessionId": report.child_session_id,
+                "sourceToolCallId": report.source_tool_call_id,
+                "status": status_str,
+                "elapsedMs": report.elapsed_ms,
+                "readOnly": report.read_only,
+                "writePaths": report.write_paths,
+                "resumed": report.resumed,
+            });
+            self.store.append_transcript_item(NewTranscriptItem {
+                session_id: session_id.to_string(),
+                run_id: Some(run_id.to_string()),
+                role: TranscriptRole::Tool,
+                content: content.clone(),
+                prompt_context: Some(meta.to_string()),
+                reasoning: None,
+                reasoning_signature: None,
+                tool_calls: vec![],
+                tool_call_id: Some(tool_call_id.clone()),
+                tool_name: Some("subagent_report".into()),
+                is_error,
+                artifact_id: None,
+            })?;
+            let preview: String = content.chars().take(240).collect();
+            let _ = self.event_tx.send(SessionEvent::ToolCallFinished {
+                session_id: session_id.to_string(),
+                run_id: run_id.to_string(),
+                tool_call_id,
+                tool_name: "subagent_report".into(),
+                preview,
+                is_error,
+                artifact_id: None,
+            });
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    async fn execute_subagent_spawn_tool(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        args: &Value,
+        cancel: CancellationToken,
+    ) -> (String, bool) {
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("子助手");
+        let task = args
+            .get("task")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if task.is_empty() {
+            return ("请提供明确的子任务指令（task 不能为空）。".into(), true);
+        }
+        let resume_session_id = args
+            .get("resume_session_id")
+            .or_else(|| args.get("resumeSessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let model_hint = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let thinking_level = args
+            .get("thinking_level")
+            .or_else(|| args.get("thinkingLevel"))
+            .and_then(Value::as_str)
+            .and_then(ThinkingLevel::parse);
+        let read_only = args
+            .get("read_only")
+            .or_else(|| args.get("readOnly"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let budget_usd = args
+            .get("cost_budget_usd")
+            .or_else(|| args.get("costBudgetUsd"))
+            .and_then(Value::as_f64);
+
+        let opts = SubagentLaunchOptions {
+            budget_usd,
+            model_hint,
+            thinking_level,
+            read_only,
+            resume_session_id,
+            source_tool_call_id: Some(tool_call_id.to_string()),
+            publish_to_parent_transcript: false,
+            parent_cancel: Some(cancel),
+        };
+
+        match self
+            .run_subagent_with_options(session_id, name, task, opts)
+            .await
+        {
+            Ok((cid, run, summary)) => match run.status {
+                RunStatus::Completed => (format!("[子助手 {name} ({cid}) 完成]\n{summary}"), false),
+                RunStatus::Cancelled | RunStatus::Interrupted => {
+                    (format!("[子助手 {name} ({cid}) 已取消]\n{summary}"), true)
+                }
+                _ => (
+                    format!(
+                        "[子助手 {name} ({cid}) 失败]\n{summary}\n\n提示：如需接着完成剩余工作，可再次调用 subagent_spawn 并传入 resume_session_id=\"{cid}\"。"
+                    ),
+                    true,
+                ),
+            },
+            Err(OrchestratorError::Ai(AiError::Cancelled)) => {
+                (format!("[子助手 {name} 已取消] 任务在执行前被取消。"), true)
+            }
+            Err(e) => (format!("[子助手 {name} 启动失败] {e}"), true),
         }
     }
 
@@ -3648,12 +4271,23 @@ fn meta_tool_definitions() -> Vec<AiToolDefinition> {
         },
         AiToolDefinition {
             name: "subagent_spawn".into(),
-            description: "Delegate an independent subtask to a child agent session (max depth 3).".into(),
+            description: "Delegate a self-contained subtask to an isolated child session (max depth 3) so verbose intermediate steps do not bloat the main conversation. By default (`background: true`), launches asynchronously in the background (up to 4 concurrent) and returns immediately so you can continue other independent local work right away; completed results are automatically delivered into your inbox before your next step, or wake you silently if you stop calling tools to wait (NEVER poll for progress). Only set `background: false` for very short blocking subtasks where no parallel local work is possible. Set `read_only: true` for codebase research/audits; when modifying files in parallel, declare `write_paths` so overlapping edits queue safely instead of colliding. Pass `resume_session_id` to continue an unfinished or failed child session instead of starting from scratch.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Short role or subtask name" },
-                    "task": { "type": "string", "description": "Clear instruction for the subagent" }
+                    "task": { "type": "string", "description": "Clear, self-contained instruction for the subagent (or follow-up instruction when resuming)" },
+                    "background": { "type": "boolean", "description": "Run asynchronously in the background (default true). Set false only to block synchronously until finished." },
+                    "write_paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional workspace-relative files or directories this subagent will modify (ignored when read_only=true). Overlapping write_paths across active background subagents are queued automatically."
+                    },
+                    "resume_session_id": { "type": "string", "description": "Optional existing child session ID (ses_xxx) belonging to this conversation to continue previous work" },
+                    "model": { "type": "string", "description": "Optional configured model name/ID (e.g. a faster or lighter model) for this subagent; omit to inherit parent model" },
+                    "thinking_level": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Optional reasoning depth override; omit to inherit (auto-stepped down from xhigh/max to high for speed)" },
+                    "read_only": { "type": "boolean", "description": "Set true to restrict the subagent to read-only sandbox tools (recommended for parallel codebase investigation)" },
+                    "cost_budget_usd": { "type": "number", "description": "Optional USD budget cap for this child session" }
                 },
                 "required": ["name", "task"]
             }),
@@ -3685,6 +4319,38 @@ fn meta_tool_definitions() -> Vec<AiToolDefinition> {
             }),
         },
     ]
+}
+
+fn friendly_model_error_hint(err: &AiError, is_official: bool) -> &'static str {
+    if err.is_transient_transport_error() {
+        return "网络连接或模型服务流式传输意外中断（已自动重试仍失败）。通常与 API Key 或协议配置无关，多为中转站或上游短暂波动、超时所致，请稍后重试或切换更稳定的模型线路。";
+    }
+    match err {
+        AiError::MissingApiKey(_) => {
+            "请前往「设置 -> 自定义模型」补全并保存 API Key。"
+        }
+        AiError::ProviderStatus { status: 401 | 403, .. } => {
+            if is_official {
+                "请检查「设置 -> 官方直登」中的账号授权状态；如授权已失效请退出后重新登录。"
+            } else {
+                "模型接口鉴权未通过，请检查设置中的 API Key 是否有效、权限或余额是否充足。"
+            }
+        }
+        AiError::ProviderStatus { status: 404, .. } => {
+            "模型接口地址或模型 ID 不存在，请检查设置中的接口地址、模型名称和协议类型（OpenAI Completions / Responses / Anthropic）。"
+        }
+        AiError::ProviderStatus {
+            status: 408 | 429 | 500..=599,
+            ..
+        } => "模型服务当前繁忙、触发限流或暂时不可用（已自动重试仍失败），请稍后再试或切换其他模型线路。",
+        _ => {
+            if is_official {
+                "请检查「设置 -> 官方直登」中的账号授权状态、账号余额或网络连接；如授权已失效请退出后重新登录。"
+            } else {
+                "请检查设置中的模型 API Key、接口地址和协议类型（OpenAI Completions / Responses / Anthropic）。"
+            }
+        }
+    }
 }
 
 fn provider_api_str(kind: ProviderKind, official_auth: Option<&OfficialAuth>) -> &'static str {
@@ -3895,6 +4561,7 @@ pub(crate) fn build_base_system_prompt(
             - 用户要求创建或管理定时自动任务时，调用 automation_manage。\n\
             - 仅在用户明确要求或清楚表达保存意图时才写入规则、记忆或技能；不要未经同意静默改写。保存后明确告知用户已保存的内容、生效范围，以及可在「设置 -> 规则与记忆」或「技能管理」中随时查看、编辑、关闭或删除。\n\
          6. 当可用技能清单中的技能适用于当前任务时，动手前先调用 skill_load 加载完整指南；也可用 skill_list 浏览技能、memory_search 检索本会话历史压缩记忆、subagent_spawn 委派子任务。\n\
+            - 【任务分工原则】1～2 个文件的小改动或强依赖当前上下文的修改，直接亲自执行（更快且命中缓存）；大范围代码调研、只读排查或互不干扰的独立子任务，可用 subagent_spawn（默认后台异步执行、最多 4 并发，派完后先立刻做其他不依赖它的本地工作；手头暂时没活时直接停止调用工具，系统会零消耗静默等待并在首个子任务完成时自动唤醒你，严禁循环查询进度或在拿到结果前提前编造结论；纯调研设 read_only=true，需改文件时声明 write_paths 防撞车；未完成或失败可传 resume_session_id 续跑）；跨模块重型协作仅在用户明确需要团队协作时调用 TeamCreate。\n\
          7. 用户消息末尾附带的「参考上下文快照」（如项目 README、长期记忆、团队实时状态）仅在变化时增量追加；如历史中出现多份快照，一律以最新一份为准，已清空项不再作为当前依据。"
     )
 }
@@ -5533,5 +6200,825 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(store.get_session(&session.id).unwrap().title, "自定义固定标题");
+    }
+
+    #[test]
+    fn tool_exposure_hides_team_member_tools_outside_team_and_caps_subagent_depth() {
+        let data_dir = tempdir().unwrap();
+        let ws_dir = tempdir().unwrap();
+        let (store, _) = Store::open(data_dir.path()).unwrap();
+        let orch = Orchestrator::new(store.clone());
+        let ws = store.ensure_workspace(ws_dir.path(), Some("tools-ws")).unwrap();
+        let model = store.get_default_model().unwrap();
+
+        let root = store
+            .create_session(
+                &ws.id,
+                Some("主对话"),
+                &model.id,
+                SandboxPolicy::WorkspaceWrite,
+                ApprovalPolicy::Never,
+            )
+            .unwrap();
+        let root_bundle = orch.build_session_prompt_bundle(&root, &ws, &model, &[], None);
+        let root_names: HashSet<&str> = root_bundle.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(root_names.contains("TeamCreate"));
+        assert!(root_names.contains("AgentTemplates"));
+        assert!(root_names.contains("subagent_spawn"));
+        assert!(!root_names.contains("Agent"));
+        assert!(!root_names.contains("TaskCreate"));
+        assert!(!root_names.contains("TeamFinish"));
+        assert!(!root_names.contains("SendMessage"));
+
+        let c1 = store.create_child_session(&root.id, "一层", None).unwrap();
+        let c1_bundle = orch.build_session_prompt_bundle(&c1, &ws, &model, &[], None);
+        let c1_names: HashSet<&str> = c1_bundle.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(!c1_names.contains("TeamCreate"));
+        assert!(!c1_names.contains("Agent"));
+        assert!(c1_names.contains("subagent_spawn"));
+
+        let c2 = store.create_child_session(&c1.id, "二层", None).unwrap();
+        let c3 = store.create_child_session(&c2.id, "三层", None).unwrap();
+        let c3_bundle = orch.build_session_prompt_bundle(&c3, &ws, &model, &[], None);
+        let c3_names: HashSet<&str> = c3_bundle.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(!c3_names.contains("subagent_spawn"));
+    }
+
+    #[tokio::test]
+    async fn subagent_spawn_records_single_result_propagates_failure_and_supports_resume_and_overrides() {
+        let data_dir = tempdir().unwrap();
+        let ws_dir = tempdir().unwrap();
+        let (store, _) = Store::open(data_dir.path()).unwrap();
+        let ws = store.ensure_workspace(ws_dir.path(), Some("sub-ws")).unwrap();
+        let orch = Orchestrator::new(store.clone());
+
+        // Add a lightweight demo model and a broken model that triggers a fast failure.
+        let light_model = store
+            .upsert_model(wuming_store::UpsertModelInput {
+                name: "demo-fast".into(),
+                provider: wuming_protocol::ProviderKind::Demo,
+                base_url: "http://127.0.0.1:9".into(),
+                model_id: "demo-fast-mini".into(),
+                api_key: None,
+                context_window: 64_000,
+                max_output_tokens: 4096,
+                set_default: false,
+            })
+            .unwrap();
+        let broken_model = store
+            .upsert_model(wuming_store::UpsertModelInput {
+                name: "broken-provider".into(),
+                provider: wuming_protocol::ProviderKind::OpenAiCompatible,
+                base_url: "https://example.invalid/v1".into(),
+                model_id: "broken-model".into(),
+                api_key: None, // triggers MissingApiKey immediately without network
+                context_window: 64_000,
+                max_output_tokens: 4096,
+                set_default: false,
+            })
+            .unwrap();
+        let default_model = store.get_default_model().unwrap();
+
+        let parent = store
+            .create_session(
+                &ws.id,
+                Some("父对话"),
+                &default_model.id,
+                SandboxPolicy::WorkspaceWrite,
+                ApprovalPolicy::Never,
+            )
+            .unwrap();
+        store
+            .update_session_runtime_overrides(&parent.id, None, Some(ThinkingLevel::XHigh), None)
+            .unwrap();
+
+        // 1. Failed subagent must report is_error = true, hint resume_session_id, and NOT append a duplicate `subagent` item.
+        let (fail_text, fail_is_err) = orch
+            .execute_subagent_spawn_tool(
+                &parent.id,
+                "call_sub_fail",
+                &json!({
+                    "name": "失败测试",
+                    "task": "执行并触发失败",
+                    "model": broken_model.name,
+                    "read_only": true
+                }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(fail_is_err, "failed subagent must set is_error=true");
+        assert!(fail_text.contains("失败") && fail_text.contains("resume_session_id="));
+        // No duplicate `subagent` item published into parent transcript
+        assert!(
+            store.list_transcript(&parent.id).unwrap().is_empty(),
+            "tool-invoked subagent_spawn must not duplicate transcript entries"
+        );
+        let children = store.list_child_sessions(&parent.id).unwrap();
+        assert_eq!(children.len(), 1);
+        let child = &children[0];
+        assert_eq!(child.source_tool_call_id.as_deref(), Some("call_sub_fail"));
+        assert_eq!(child.sandbox_policy, SandboxPolicy::ReadOnly);
+        // XHigh parent auto-steps down to High when thinking_level is omitted
+        assert_eq!(child.thinking_level, ThinkingLevel::High);
+
+        // 2. Resume the same child session with a working lightweight model & explicit low thinking
+        let (ok_text, ok_is_err) = orch
+            .execute_subagent_spawn_tool(
+                &parent.id,
+                "call_sub_resume",
+                &json!({
+                    "name": "失败测试",
+                    "task": "换轻量模型继续完成",
+                    "resume_session_id": child.id,
+                    "model": light_model.model_id,
+                    "thinking_level": "low"
+                }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!ok_is_err, "resumed subagent should succeed, got: {ok_text}");
+        assert!(ok_text.contains(&child.id));
+        assert_eq!(store.list_child_sessions(&parent.id).unwrap().len(), 1);
+        let updated_child = store.get_session(&child.id).unwrap();
+        assert_eq!(updated_child.model_profile_id, light_model.id);
+        assert_eq!(updated_child.thinking_level, ThinkingLevel::Low);
+    }
+
+    #[tokio::test]
+    async fn parallel_subagent_spawn_calls_execute_concurrently_and_preserve_order() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let turn_counter = Arc::new(AtomicU64::new(0));
+        let turn_counter_srv = turn_counter.clone();
+        let in_flight = Arc::new(AtomicU64::new(0));
+        let max_concurrent = Arc::new(AtomicU64::new(0));
+        let in_flight_srv = in_flight.clone();
+        let max_concurrent_srv = max_concurrent.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = turn_counter_srv.clone();
+                let in_flight = in_flight_srv.clone();
+                let max_concurrent = max_concurrent_srv.clone();
+                tokio::spawn(async move {
+                    // Read full HTTP request (headers + Content-Length body) so reqwest never sees premature close.
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let mut expected_total: Option<usize> = None;
+                    loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let header_str = String::from_utf8_lossy(&raw[..pos]);
+                                let content_len = header_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(pos + 4 + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if raw.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&raw).to_string();
+
+                    let is_child_1 = !req_text.contains("并行跑两个子任务") && req_text.contains("子任务一");
+                    let is_child_2 = !req_text.contains("并行跑两个子任务") && req_text.contains("子任务二");
+                    let body = if is_child_1 || is_child_2 {
+                        let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        let mut prev = max_concurrent.load(Ordering::SeqCst);
+                        while active > prev {
+                            match max_concurrent.compare_exchange(
+                                prev,
+                                active,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            ) {
+                                Ok(_) => break,
+                                Err(p) => prev = p,
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let label = if is_child_1 { "一完成" } else { "二完成" };
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{label}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                        )
+                    } else {
+                        let step = counter.fetch_add(1, Ordering::SeqCst);
+                        if step == 0 {
+                            let tc_json = serde_json::json!({
+                                "choices": [{
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_par_1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "subagent_spawn",
+                                                    "arguments": "{\"name\":\"任务A\",\"task\":\"执行子任务一\",\"read_only\":true,\"background\":false}"
+                                                }
+                                            },
+                                            {
+                                                "index": 1,
+                                                "id": "call_par_2",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "subagent_spawn",
+                                                    "arguments": "{\"name\":\"任务B\",\"task\":\"执行子任务二\",\"read_only\":true,\"background\":false}"
+                                                }
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls"
+                                }]
+                            });
+                            format!("data: {tc_json}\n\ndata: [DONE]\n\n")
+                        } else {
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"全部汇总完成\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                        }
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+
+        let data_dir = tempdir().unwrap();
+        let ws_dir = tempdir().unwrap();
+        let (store, _) = Store::open(data_dir.path()).unwrap();
+        let ws = store.ensure_workspace(ws_dir.path(), Some("par-ws")).unwrap();
+        let model = store
+            .upsert_model(wuming_store::UpsertModelInput {
+                name: "mock-par".into(),
+                provider: wuming_protocol::ProviderKind::OpenAiCompatible,
+                base_url: format!("http://{addr}/v1"),
+                model_id: "mock-par".into(),
+                api_key: Some("sk-test".into()),
+                context_window: 128_000,
+                max_output_tokens: 1024,
+                set_default: true,
+            })
+            .unwrap();
+        let parent = store
+            .create_session(
+                &ws.id,
+                Some("并行主对话"),
+                &model.id,
+                SandboxPolicy::WorkspaceWrite,
+                ApprovalPolicy::Never,
+            )
+            .unwrap();
+        let orch = Orchestrator::new(store.clone());
+
+        let started = std::time::Instant::now();
+        let run = orch.run_turn(&parent.id, "并行跑两个子任务").await.unwrap();
+        let elapsed = started.elapsed();
+        server.abort();
+
+        assert_eq!(run.status, RunStatus::Completed);
+        assert!(
+            max_concurrent.load(Ordering::SeqCst) >= 2,
+            "expected at least 2 subagent requests in flight concurrently, got max={}",
+            max_concurrent.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(750),
+            "2 x 400ms subagents should run concurrently (<750ms), took {:?}",
+            elapsed
+        );
+
+        let items = store.list_transcript(&parent.id).unwrap();
+        let tool_items: Vec<&TranscriptItem> = items
+            .iter()
+            .filter(|i| i.role == TranscriptRole::Tool)
+            .collect();
+        // Exactly 2 subagent_spawn tool results, NO duplicate `subagent` items, in exact call order.
+        assert_eq!(tool_items.len(), 2);
+        assert_eq!(tool_items[0].tool_name.as_deref(), Some("subagent_spawn"));
+        assert_eq!(tool_items[0].tool_call_id.as_deref(), Some("call_par_1"));
+        assert!(tool_items[0].content.contains("一完成"));
+        assert!(!tool_items[0].is_error);
+        assert_eq!(tool_items[1].tool_name.as_deref(), Some("subagent_spawn"));
+        assert_eq!(tool_items[1].tool_call_id.as_deref(), Some("call_par_2"));
+        assert!(tool_items[1].content.contains("二完成"));
+        assert!(!tool_items[1].is_error);
+    }
+
+    #[test]
+    fn write_scope_normalization_and_overlap_rules() {
+        use crate::workflows::{normalize_write_scope, write_scopes_overlap};
+
+        let a = vec![normalize_write_scope("./src\\auth/").unwrap()];
+        let b = vec![normalize_write_scope("src/auth/login.rs").unwrap()];
+        let c = vec![normalize_write_scope("src/auth_v2/login.rs").unwrap()];
+        let root = vec![normalize_write_scope(".").unwrap()];
+
+        assert!(write_scopes_overlap(&a, &b), "parent dir must overlap nested file");
+        assert!(!write_scopes_overlap(&a, &c), "sibling prefix must NOT false-positive overlap");
+        assert!(write_scopes_overlap(&root, &c), "workspace root overlaps everything");
+        assert!(!write_scopes_overlap(&[], &a), "empty scope does not lock");
+    }
+
+    #[tokio::test]
+    async fn async_subagent_returns_immediately_parent_does_local_work_and_wakes_on_completion() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let parent_step = Arc::new(AtomicU64::new(0));
+        let parent_step_srv = parent_step.clone();
+        let child_finished_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_finished_srv = child_finished_flag.clone();
+        let local_tool_ran_before_child_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let local_tool_flag_srv = local_tool_ran_before_child_done.clone();
+        let final_saw_child_report = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let final_saw_srv = final_saw_child_report.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let step_ctr = parent_step_srv.clone();
+                let child_done = child_finished_srv.clone();
+                let local_before_done = local_tool_flag_srv.clone();
+                let saw_report = final_saw_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let mut expected_total: Option<usize> = None;
+                    loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let header_str = String::from_utf8_lossy(&raw[..pos]);
+                                let content_len = header_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(pos + 4 + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if raw.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&raw).to_string();
+
+                    let is_child = !req_text.contains("主控任务入口") && req_text.contains("后台查后端日志");
+                    let body = if is_child {
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        child_done.store(true, Ordering::SeqCst);
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"后端根因：连接池超时\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                    } else {
+                        let step = step_ctr.fetch_add(1, Ordering::SeqCst);
+                        match step {
+                            0 => {
+                                // Step 0: dispatch async subagent (default background=true)
+                                let tc_json = serde_json::json!({
+                                    "choices": [{
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": 0,
+                                                "id": "call_bg_1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "subagent_spawn",
+                                                    "arguments": "{\"name\":\"后端排查\",\"task\":\"后台查后端日志\",\"read_only\":true}"
+                                                }
+                                            }]
+                                        },
+                                        "finish_reason": "tool_calls"
+                                    }]
+                                });
+                                format!("data: {tc_json}\n\ndata: [DONE]\n\n")
+                            }
+                            1 => {
+                                // Step 1: parent immediately runs local read_file BEFORE child finishes!
+                                if !child_done.load(Ordering::SeqCst) {
+                                    local_before_done.store(true, Ordering::SeqCst);
+                                }
+                                let tc_json = serde_json::json!({
+                                    "choices": [{
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": 0,
+                                                "id": "call_local_read",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "read_file",
+                                                    "arguments": "{\"path\":\"local.txt\"}"
+                                                }
+                                            }]
+                                        },
+                                        "finish_reason": "tool_calls"
+                                    }]
+                                });
+                                format!("data: {tc_json}\n\ndata: [DONE]\n\n")
+                            }
+                            2 => {
+                                // Step 2: parent has finished local work and yields silently while child still runs
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"本地文件已读完，等后台子助手回报。\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                            }
+                            _ => {
+                                // Step 3: woken up after child finishes — must see child's report in messages!
+                                if req_text.contains("后端根因：连接池超时") {
+                                    saw_report.store(true, Ordering::SeqCst);
+                                }
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"已结合本地与后台子助手结论完成收尾。\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                            }
+                        }
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+
+        let data_dir = tempdir().unwrap();
+        let ws_dir = tempdir().unwrap();
+        fs::write(ws_dir.path().join("local.txt"), "local frontend button fix").unwrap();
+        let (store, _) = Store::open(data_dir.path()).unwrap();
+        let ws = store.ensure_workspace(ws_dir.path(), Some("async-ws")).unwrap();
+        let model = store
+            .upsert_model(wuming_store::UpsertModelInput {
+                name: "mock-async".into(),
+                provider: wuming_protocol::ProviderKind::OpenAiCompatible,
+                base_url: format!("http://{addr}/v1"),
+                model_id: "mock-async".into(),
+                api_key: Some("sk-test".into()),
+                context_window: 128_000,
+                max_output_tokens: 1024,
+                set_default: true,
+            })
+            .unwrap();
+        let parent = store
+            .create_session(
+                &ws.id,
+                Some("异步主对话"),
+                &model.id,
+                SandboxPolicy::WorkspaceWrite,
+                ApprovalPolicy::Never,
+            )
+            .unwrap();
+        let orch = Orchestrator::new(store.clone());
+        let mut rx = orch.subscribe();
+        let waiting_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiting_seen_task = waiting_seen.clone();
+        let evt_task = tokio::spawn(async move {
+            while let Ok(evt) = rx.recv().await {
+                if let SessionEvent::WaitingForSubagents { active_count, .. } = evt {
+                    if active_count > 0 {
+                        waiting_seen_task.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let run = orch.run_turn(&parent.id, "主控任务入口").await.unwrap();
+        evt_task.abort();
+        server.abort();
+
+        assert_eq!(run.status, RunStatus::Completed);
+        assert!(
+            local_tool_ran_before_child_done.load(Ordering::SeqCst),
+            "parent must proceed to local tool work BEFORE background subagent finishes"
+        );
+        assert!(
+            waiting_seen.load(Ordering::SeqCst),
+            "parent must emit WaitingForSubagents when parked silently waiting for background child"
+        );
+        assert!(
+            final_saw_child_report.load(Ordering::SeqCst),
+            "woken parent round must receive the background subagent's report"
+        );
+
+        let items = store.list_transcript(&parent.id).unwrap();
+        let report_item = items
+            .iter()
+            .find(|i| i.tool_name.as_deref() == Some("subagent_report"))
+            .expect("persisted subagent_report item");
+        assert!(!report_item.is_error);
+        assert!(report_item.content.contains("后端根因：连接池超时"));
+        let meta: Value = serde_json::from_str(
+            report_item
+                .prompt_context
+                .as_deref()
+                .expect("structured report metadata in prompt_context"),
+        )
+        .unwrap();
+        assert_eq!(meta["name"], "后端排查");
+        assert_eq!(meta["status"], "completed");
+        assert_eq!(meta["readOnly"], true);
+    }
+
+    #[tokio::test]
+    async fn async_subagent_first_completed_wakes_parent_and_write_paths_serialize() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let parent_step = Arc::new(AtomicU64::new(0));
+        let parent_step_srv = parent_step.clone();
+        let overlap_in_flight = Arc::new(AtomicU64::new(0));
+        let overlap_max = Arc::new(AtomicU64::new(0));
+        let overlap_in_flight_srv = overlap_in_flight.clone();
+        let overlap_max_srv = overlap_max.clone();
+        let slow_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow_done_srv = slow_done.clone();
+        let woke_before_slow_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let woke_before_slow_srv = woke_before_slow_done.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let step_ctr = parent_step_srv.clone();
+                let in_flight = overlap_in_flight_srv.clone();
+                let max_conc = overlap_max_srv.clone();
+                let slow_done = slow_done_srv.clone();
+                let woke_early = woke_before_slow_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let mut expected_total: Option<usize> = None;
+                    loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let header_str = String::from_utf8_lossy(&raw[..pos]);
+                                let content_len = header_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(pos + 4 + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if raw.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&raw).to_string();
+
+                    let is_fast = !req_text.contains("测试先到先醒与写范围串行") && req_text.contains("快写任务");
+                    let is_slow = !req_text.contains("测试先到先醒与写范围串行") && req_text.contains("慢写任务");
+                    let body = if is_fast || is_slow {
+                        let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        let mut prev = max_conc.load(Ordering::SeqCst);
+                        while active > prev {
+                            match max_conc.compare_exchange(
+                                prev,
+                                active,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            ) {
+                                Ok(_) => break,
+                                Err(p) => prev = p,
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(if is_fast { 150 } else { 320 })).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        if is_slow {
+                            slow_done.store(true, Ordering::SeqCst);
+                        }
+                        let msg = if is_fast { "快写已完成" } else { "慢写已完成" };
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{msg}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                        )
+                    } else {
+                        let step = step_ctr.fetch_add(1, Ordering::SeqCst);
+                        match step {
+                            0 => {
+                                // Dispatch two overlapping write_paths background subagents
+                                let tc_json = serde_json::json!({
+                                    "choices": [{
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": 0,
+                                                    "id": "call_w_1",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "subagent_spawn",
+                                                        "arguments": "{\"name\":\"写手A\",\"task\":\"快写任务\",\"write_paths\":[\"src/auth\"]}"
+                                                    }
+                                                },
+                                                {
+                                                    "index": 1,
+                                                    "id": "call_w_2",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "subagent_spawn",
+                                                        "arguments": "{\"name\":\"写手B\",\"task\":\"慢写任务\",\"write_paths\":[\"src/auth/login.rs\"]}"
+                                                    }
+                                                }
+                                            ]
+                                        },
+                                        "finish_reason": "tool_calls"
+                                    }]
+                                });
+                                format!("data: {tc_json}\n\ndata: [DONE]\n\n")
+                            }
+                            1 => {
+                                // Immediately yield to wait for first completion
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"等待子助手依次回报\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                            }
+                            2 => {
+                                // Woke up right after fast finished while slow is STILL running!
+                                if !slow_done.load(Ordering::SeqCst) && req_text.contains("快写已完成") {
+                                    woke_early.store(true, Ordering::SeqCst);
+                                }
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"已先收到写手A结果，继续等写手B\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                            }
+                            _ => {
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"写手A与写手B全部汇总完毕\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                            }
+                        }
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+
+        let data_dir = tempdir().unwrap();
+        let ws_dir = tempdir().unwrap();
+        let (store, _) = Store::open(data_dir.path()).unwrap();
+        let ws = store.ensure_workspace(ws_dir.path(), Some("scope-ws")).unwrap();
+        let model = store
+            .upsert_model(wuming_store::UpsertModelInput {
+                name: "mock-scope".into(),
+                provider: wuming_protocol::ProviderKind::OpenAiCompatible,
+                base_url: format!("http://{addr}/v1"),
+                model_id: "mock-scope".into(),
+                api_key: Some("sk-test".into()),
+                context_window: 128_000,
+                max_output_tokens: 1024,
+                set_default: true,
+            })
+            .unwrap();
+        let parent = store
+            .create_session(
+                &ws.id,
+                Some("写范围主对话"),
+                &model.id,
+                SandboxPolicy::WorkspaceWrite,
+                ApprovalPolicy::Never,
+            )
+            .unwrap();
+        let orch = Orchestrator::new(store.clone());
+
+        let run = orch
+            .run_turn(&parent.id, "测试先到先醒与写范围串行")
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(run.status, RunStatus::Completed);
+        assert_eq!(
+            overlap_max.load(Ordering::SeqCst),
+            1,
+            "overlapping write_paths must serialize (max concurrent == 1)"
+        );
+        assert!(
+            woke_before_slow_done.load(Ordering::SeqCst),
+            "parent must wake immediately upon first child completion before slower child finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_subagent_parent_abort_cascades_and_descendant_approvals_bubble_up() {
+        let data_dir = tempdir().unwrap();
+        let ws_dir = tempdir().unwrap();
+        let (store, _) = Store::open(data_dir.path()).unwrap();
+        let ws = store.ensure_workspace(ws_dir.path(), Some("appr-ws")).unwrap();
+        let model = store.get_default_model().unwrap();
+        let parent = store
+            .create_session(
+                &ws.id,
+                Some("主对话"),
+                &model.id,
+                SandboxPolicy::WorkspaceWrite,
+                ApprovalPolicy::OnRisk,
+            )
+            .unwrap();
+        let child = store
+            .create_child_session(&parent.id, "高危排查子助手", None)
+            .unwrap();
+        let grandchild = store
+            .create_child_session(&child.id, "二级子助手", None)
+            .unwrap();
+        let run = store.create_run(&grandchild.id).unwrap();
+        let appr = store
+            .create_approval(
+                &grandchild.id,
+                &run.id,
+                "exec",
+                "执行命令 cargo test",
+                &json!({"command": "cargo test"}),
+            )
+            .unwrap();
+
+        let orch = Orchestrator::new(store.clone());
+        assert!(orch.is_descendant_of(&grandchild.id, &parent.id));
+        assert_eq!(orch.ancestor_session_ids(&grandchild.id), vec![child.id.clone(), parent.id.clone()]);
+
+        let bubbled = orch.list_descendant_pending_approvals(&parent.id);
+        assert_eq!(bubbled.len(), 1);
+        assert_eq!(bubbled[0].0, "二级子助手");
+        assert_eq!(bubbled[0].1.id, appr.id);
+
+        // Register a queued background subagent entry and verify cancel_session_cascade cancels it cleanly
+        let child_tok = CancellationToken::new();
+        {
+            let mut reg = orch.bg_subagents.lock().unwrap();
+            reg.insert(
+                child.id.clone(),
+                workflows::BgSubagentRuntimeEntry {
+                    child_session_id: child.id.clone(),
+                    parent_session_id: parent.id.clone(),
+                    name: "高危排查子助手".into(),
+                    status: workflows::BgSubagentStatus::Queued,
+                    started_at: Utc::now().timestamp_millis(),
+                    cancel: child_tok.clone(),
+                },
+            );
+        }
+        assert_eq!(orch.bg_subagent_status(&child.id), Some("queued"));
+        let cancelled = orch.cancel_session_cascade(&parent.id);
+        assert!(cancelled >= 1);
+        assert!(child_tok.is_cancelled());
     }
 }

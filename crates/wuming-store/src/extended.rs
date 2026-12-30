@@ -17,6 +17,38 @@ use wuming_protocol::{
 
 use crate::{crypto, parse_dt, Store, StoreError};
 
+#[derive(Debug, Default, Clone)]
+pub struct ChildSessionOptions {
+    pub budget_usd: Option<f64>,
+    pub model_profile_id: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub sandbox_policy: Option<SandboxPolicy>,
+    pub source_tool_call_id: Option<String>,
+}
+
+fn sandbox_rank(policy: SandboxPolicy) -> u8 {
+    match policy {
+        SandboxPolicy::ReadOnly => 0,
+        SandboxPolicy::WorkspaceWrite => 1,
+        SandboxPolicy::Unrestricted => 2,
+    }
+}
+
+fn clamp_child_sandbox(parent: SandboxPolicy, requested: SandboxPolicy) -> SandboxPolicy {
+    if sandbox_rank(requested) <= sandbox_rank(parent) {
+        requested
+    } else {
+        parent
+    }
+}
+
+fn default_child_thinking_level(parent: ThinkingLevel) -> ThinkingLevel {
+    match parent {
+        ThinkingLevel::Max | ThinkingLevel::XHigh => ThinkingLevel::High,
+        other => other,
+    }
+}
+
 pub fn init_extended_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "
@@ -311,6 +343,7 @@ pub fn init_extended_schema(conn: &Connection) -> Result<(), StoreError> {
     for alter in [
         "ALTER TABLE sessions ADD COLUMN thinking_level TEXT NOT NULL DEFAULT 'off'",
         "ALTER TABLE sessions ADD COLUMN parent_session_id TEXT",
+        "ALTER TABLE sessions ADD COLUMN source_tool_call_id TEXT",
         "ALTER TABLE sessions ADD COLUMN depth INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE sessions ADD COLUMN budget_usd REAL",
         "ALTER TABLE sessions ADD COLUMN spent_usd REAL NOT NULL DEFAULT 0.0",
@@ -487,40 +520,125 @@ impl Store {
         title: &str,
         budget_usd: Option<f64>,
     ) -> Result<SessionRecord, StoreError> {
+        self.create_child_session_with_options(
+            parent_session_id,
+            title,
+            ChildSessionOptions {
+                budget_usd,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn create_child_session_with_options(
+        &self,
+        parent_session_id: &str,
+        title: &str,
+        opts: ChildSessionOptions,
+    ) -> Result<SessionRecord, StoreError> {
         let parent = self.get_session(parent_session_id)?;
         if parent.depth >= 3 {
             return Err(StoreError::InvalidState(
                 "maximum subagent nesting depth (3) reached".into(),
             ));
         }
+        let model_profile_id = opts
+            .model_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&parent.model_profile_id);
+        let sandbox_policy = match opts.sandbox_policy {
+            Some(requested) => clamp_child_sandbox(parent.sandbox_policy, requested),
+            None => parent.sandbox_policy,
+        };
+        let thinking_level = opts
+            .thinking_level
+            .unwrap_or_else(|| default_child_thinking_level(parent.thinking_level));
         let child = self.create_session(
             &parent.workspace_id,
             Some(title),
-            &parent.model_profile_id,
-            parent.sandbox_policy,
+            model_profile_id,
+            sandbox_policy,
             parent.approval_policy,
         )?;
-        let effective_budget = match (parent.budget_usd, budget_usd) {
+        let effective_budget = match (parent.budget_usd, opts.budget_usd) {
             (Some(p), Some(c)) => Some(p.min(c)),
             (Some(p), None) => Some((p - parent.spent_usd).max(0.0)),
             (None, Some(c)) => Some(c),
             (None, None) => None,
         };
+        let source_tool_call_id = opts
+            .source_tool_call_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE sessions
-             SET parent_session_id = ?1, depth = ?2, thinking_level = ?3, budget_usd = ?4
-             WHERE id = ?5",
+             SET parent_session_id = ?1, depth = ?2, thinking_level = ?3, budget_usd = ?4, source_tool_call_id = ?5
+             WHERE id = ?6",
             params![
                 parent.id,
                 parent.depth + 1,
-                parent.thinking_level.as_str(),
+                thinking_level.as_str(),
                 effective_budget,
+                source_tool_call_id,
                 child.id
             ],
         )?;
         drop(conn);
         self.get_session(&child.id)
+    }
+
+    pub fn update_session_runtime_overrides(
+        &self,
+        session_id: &str,
+        model_profile_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        sandbox_policy: Option<SandboxPolicy>,
+    ) -> Result<SessionRecord, StoreError> {
+        let current = self.get_session(session_id)?;
+        let next_model = model_profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&current.model_profile_id);
+        let next_thinking = thinking_level.unwrap_or(current.thinking_level);
+        let next_sandbox = match sandbox_policy {
+            Some(requested) => clamp_child_sandbox(current.sandbox_policy, requested),
+            None => current.sandbox_policy,
+        };
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions
+             SET model_profile_id = ?1, thinking_level = ?2, sandbox_policy = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![
+                next_model,
+                next_thinking.as_str(),
+                next_sandbox.as_str(),
+                now,
+                session_id
+            ],
+        )?;
+        drop(conn);
+        self.get_session(session_id)
+    }
+
+    pub fn first_user_prompt(&self, session_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT content FROM transcript_items
+             WHERE session_id = ?1 AND role = 'user'
+             ORDER BY seq ASC LIMIT 1",
+            params![session_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn list_child_sessions(&self, parent_session_id: &str) -> Result<Vec<SessionRecord>, StoreError> {
@@ -3230,18 +3348,81 @@ impl Store {
     }
 
     pub fn pop_next_followup(&self, session_id: &str) -> Result<Option<QueuedFollowUpRecord>, StoreError> {
-        let list = self.list_queued_followups(session_id)?;
-        // Steer entries get priority over regular follow_up entries
-        let next = list
-            .iter()
-            .find(|q| q.mode == "steer")
-            .or_else(|| list.first())
-            .cloned();
+        let conn = self.conn.lock().unwrap();
+        let next = conn
+            .query_row(
+                "SELECT id, session_id, mode, content_json, created_at, updated_at
+                 FROM queued_followups
+                 WHERE session_id = ?1
+                 ORDER BY CASE WHEN mode = 'steer' THEN 0 ELSE 1 END,
+                          CASE WHEN mode = 'steer' THEN updated_at ELSE created_at END ASC
+                 LIMIT 1",
+                params![session_id],
+                |r| {
+                    let cj: String = r.get(3)?;
+                    Ok(QueuedFollowUpRecord {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        mode: r.get(2)?,
+                        content: serde_json::from_str(&cj).unwrap_or_else(|_| serde_json::json!([])),
+                        created_at: parse_dt(&r.get::<_, String>(4)?),
+                        updated_at: parse_dt(&r.get::<_, String>(5)?),
+                    })
+                },
+            )
+            .optional()?;
         if let Some(ref item) = next {
-            let conn = self.conn.lock().unwrap();
             conn.execute("DELETE FROM queued_followups WHERE id = ?1", params![item.id])?;
         }
         Ok(next)
+    }
+
+    pub fn promote_queued_followup_to_steer(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+    ) -> Result<QueuedFollowUpRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let existing = conn
+            .query_row(
+                "SELECT id, session_id, mode, content_json, created_at, updated_at
+                 FROM queued_followups WHERE id = ?1 AND session_id = ?2",
+                params![entry_id, session_id],
+                |r| {
+                    let cj: String = r.get(3)?;
+                    Ok(QueuedFollowUpRecord {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        mode: r.get(2)?,
+                        content: serde_json::from_str(&cj).unwrap_or_else(|_| serde_json::json!([])),
+                        created_at: parse_dt(&r.get::<_, String>(4)?),
+                        updated_at: parse_dt(&r.get::<_, String>(5)?),
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("queued entry {entry_id}")))?;
+        let now = Utc::now();
+        conn.execute(
+            "UPDATE queued_followups SET mode = 'steer', updated_at = ?1
+             WHERE id = ?2 AND session_id = ?3",
+            params![now.to_rfc3339(), entry_id, session_id],
+        )?;
+        Ok(QueuedFollowUpRecord {
+            mode: "steer".to_string(),
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn demote_queued_steers_to_followup(&self, session_id: &str) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE queued_followups SET mode = 'follow_up', updated_at = ?1
+             WHERE session_id = ?2 AND mode = 'steer'",
+            params![Utc::now().to_rfc3339(), session_id],
+        )?;
+        Ok(changed)
     }
 
     pub fn update_queued_followup(
@@ -3250,8 +3431,32 @@ impl Store {
         entry_id: &str,
         new_text: &str,
     ) -> Result<(), StoreError> {
-        let content = serde_json::json!([{ "type": "text", "text": new_text }]);
         let conn = self.conn.lock().unwrap();
+        let existing_json: Option<String> = conn
+            .query_row(
+                "SELECT content_json FROM queued_followups WHERE id = ?1 AND session_id = ?2",
+                params![entry_id, session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(existing_json) = existing_json else {
+            return Err(StoreError::NotFound(format!("queued entry {entry_id}")));
+        };
+        let mut parts: Vec<Value> = Vec::new();
+        if !new_text.trim().is_empty() {
+            parts.push(serde_json::json!({ "type": "text", "text": new_text.trim() }));
+        }
+        if let Ok(Value::Array(old_parts)) = serde_json::from_str::<Value>(&existing_json) {
+            for part in old_parts {
+                if part.get("type").and_then(Value::as_str) == Some("artifact") {
+                    parts.push(part);
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(StoreError::InvalidState("请输入消息或保留附件".into()));
+        }
+        let content = Value::Array(parts);
         let changed = conn.execute(
             "UPDATE queued_followups SET content_json = ?1, updated_at = ?2
              WHERE id = ?3 AND session_id = ?4",
@@ -3264,11 +3469,25 @@ impl Store {
     }
 
     pub fn delete_queued_followup(&self, session_id: &str, entry_id: &str) -> Result<Option<QueuedFollowUpRecord>, StoreError> {
-        let existing = self
-            .list_queued_followups(session_id)?
-            .into_iter()
-            .find(|e| e.id == entry_id);
         let conn = self.conn.lock().unwrap();
+        let existing = conn
+            .query_row(
+                "SELECT id, session_id, mode, content_json, created_at, updated_at
+                 FROM queued_followups WHERE id = ?1 AND session_id = ?2",
+                params![entry_id, session_id],
+                |r| {
+                    let cj: String = r.get(3)?;
+                    Ok(QueuedFollowUpRecord {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        mode: r.get(2)?,
+                        content: serde_json::from_str(&cj).unwrap_or_else(|_| serde_json::json!([])),
+                        created_at: parse_dt(&r.get::<_, String>(4)?),
+                        updated_at: parse_dt(&r.get::<_, String>(5)?),
+                    })
+                },
+            )
+            .optional()?;
         conn.execute(
             "DELETE FROM queued_followups WHERE id = ?1 AND session_id = ?2",
             params![entry_id, session_id],

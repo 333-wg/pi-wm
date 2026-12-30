@@ -168,11 +168,49 @@ pub(crate) fn is_loopback_base_url(base_url: &str) -> bool {
         || lower.starts_with("http://0.0.0.0")
 }
 
+pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as StdError;
+    let base = err.without_url_summary();
+    let mut causes: Vec<String> = Vec::new();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() && trimmed != base && !causes.iter().any(|c| c == trimmed) {
+            causes.push(trimmed.to_string());
+        }
+        cur = src.source();
+        if causes.len() >= 3 {
+            break;
+        }
+    }
+    if causes.is_empty() {
+        base
+    } else {
+        format!("{base} ({})", causes.join(": "))
+    }
+}
+
+trait ReqwestSummaryExt {
+    fn without_url_summary(&self) -> String;
+}
+
+impl ReqwestSummaryExt for reqwest::Error {
+    fn without_url_summary(&self) -> String {
+        let raw = self.to_string();
+        if let Some(idx) = raw.find(" for url (") {
+            raw[..idx].to_string()
+        } else {
+            raw
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AiError {
     #[error("模型 '{0}' 尚未保存 API Key，请在「设置 -> 自定义模型」中删除旧条目并重新填入 API Key 后获取添加")]
     MissingApiKey(String),
-    #[error("http error: {0}")]
+    #[error("http error: {}", format_reqwest_error(.0))]
     Http(#[from] reqwest::Error),
     #[error("provider returned status {status}: {body}")]
     ProviderStatus { status: u16, body: String },
@@ -180,6 +218,20 @@ pub enum AiError {
     InvalidResponse(String),
     #[error("request cancelled")]
     Cancelled,
+}
+
+impl AiError {
+    /// Returns true when the failure came from network/stream transport instability rather than
+    /// invalid credentials, URL, or protocol settings.
+    pub fn is_transient_transport_error(&self) -> bool {
+        match self {
+            AiError::Http(e) => {
+                e.is_timeout() || e.is_connect() || e.is_request() || e.is_body() || e.is_decode()
+            }
+            AiError::InvalidResponse(msg) => is_retryable_invalid_response(msg),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,10 +348,15 @@ pub fn sanitize_chat_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
                         content: content.clone(),
                         is_error: *is_error,
                     });
-                } else if pending_calls.is_empty()
-                    && (tid.starts_with("subagent:") || tid.starts_with("team-launch:"))
+                } else if (tid.starts_with("subagent:") || tid.starts_with("team-launch:"))
                     && !content.trim().is_empty()
                 {
+                    flush_pending(
+                        &mut out,
+                        &mut pending_calls,
+                        &mut pending_ids,
+                        &mut seen_results,
+                    );
                     out.push(ChatMessage::User {
                         content: content.clone(),
                     });
@@ -381,6 +438,14 @@ pub struct CompletionRequest {
 pub enum StreamDelta {
     Text(String),
     Reasoning(String),
+    Retrying {
+        attempt: usize,
+        next_attempt: usize,
+        max_attempts: usize,
+        delay_ms: u64,
+        failure_kind: String,
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -515,12 +580,16 @@ impl AiClient {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(180))
+            .pool_idle_timeout(Duration::from_secs(45))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .expect("failed to build reqwest client");
         let http_no_redirect = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(180))
+            .pool_idle_timeout(Duration::from_secs(45))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .expect("failed to build no-redirect reqwest client");
         Self {
@@ -620,14 +689,27 @@ impl AiClient {
 
             match result {
                 Ok(resp) => return Ok(resp),
-                Err(err) if is_retryable(&err) && !sink.has_emitted() && attempt + 1 < MAX_ATTEMPTS => {
+                Err(err) if is_retryable(&err) && attempt + 1 < MAX_ATTEMPTS => {
                     let backoff_ms = 600u64 * (1u64 << attempt);
+                    let err_msg = err.to_string();
+                    let failure_kind = retry_failure_kind(&err).to_string();
+                    let had_emitted = sink.has_emitted();
                     tracing::warn!(
                         attempt = attempt + 1,
+                        max_attempts = MAX_ATTEMPTS,
                         backoff_ms,
-                        error = %err,
-                        "transient provider error, retrying"
+                        had_emitted,
+                        error = %err_msg,
+                        "transient provider/stream error, retrying"
                     );
+                    let _ = delta_tx.send(StreamDelta::Retrying {
+                        attempt: attempt + 1,
+                        next_attempt: attempt + 2,
+                        max_attempts: MAX_ATTEMPTS,
+                        delay_ms: backoff_ms,
+                        failure_kind,
+                        error: err_msg,
+                    });
                     last_err = Some(err);
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(AiError::Cancelled),
@@ -642,12 +724,115 @@ impl AiClient {
     }
 }
 
+pub(crate) enum ResponsePayload {
+    Json(Value),
+    Sse(SseChunkStream),
+}
+
+pub(crate) enum SseChunkStream {
+    Buffered(Option<Vec<u8>>),
+    Live(std::pin::Pin<Box<dyn futures::Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send>>),
+}
+
+impl SseChunkStream {
+    pub async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, reqwest::Error>> {
+        match self {
+            Self::Buffered(slot) => slot.take().map(Ok),
+            Self::Live(stream) => {
+                use futures::StreamExt;
+                stream.next().await
+            }
+        }
+    }
+}
+
+pub(crate) async fn classify_success_response(
+    response: reqwest::Response,
+) -> Result<ResponsePayload, AiError> {
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if content_type.contains("application/json") && !content_type.contains("text/event-stream") {
+        let raw_bytes = response.bytes().await?;
+        if raw_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(AiError::InvalidResponse(
+                "provider returned empty response body".into(),
+            ));
+        }
+        match serde_json::from_slice::<Value>(&raw_bytes) {
+            Ok(json_body) => return Ok(ResponsePayload::Json(json_body)),
+            Err(json_err) => {
+                if looks_like_sse_payload(&raw_bytes) {
+                    return Ok(ResponsePayload::Sse(SseChunkStream::Buffered(Some(
+                        raw_bytes.to_vec(),
+                    ))));
+                }
+                let snippet = preview_body_snippet(&raw_bytes, 200);
+                return Err(AiError::InvalidResponse(format!(
+                    "failed to parse JSON response ({json_err}): {snippet}"
+                )));
+            }
+        }
+    }
+
+    use futures::StreamExt;
+    let stream = response
+        .bytes_stream()
+        .map(|item| item.map(|bytes| bytes.to_vec()));
+    Ok(ResponsePayload::Sse(SseChunkStream::Live(Box::pin(stream))))
+}
+
+pub(crate) fn preview_body_snippet(bytes: &[u8], max_chars: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = compact.chars().take(max_chars).collect();
+    if compact.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+pub(crate) fn looks_like_sse_payload(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+    text.lines().any(|line| {
+        let t = line.trim_start();
+        t.starts_with("data:") || t.starts_with("event:")
+    })
+}
+
+fn is_retryable_invalid_response(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("empty response body")
+        || lower.contains("unexpected eof")
+        || lower.contains("incomplete")
+        || lower.contains("stream truncated")
+}
+
+fn retry_failure_kind(err: &AiError) -> &'static str {
+    match err {
+        AiError::Http(e) if e.is_timeout() => "timeout",
+        AiError::Http(_) => "network",
+        AiError::ProviderStatus { status: 429, .. } => "rate_limit",
+        AiError::ProviderStatus { status: 408 | 524, .. } => "timeout",
+        AiError::ProviderStatus { .. } => "server",
+        AiError::InvalidResponse(_) => "network",
+        _ => "unknown",
+    }
+}
+
 fn is_retryable(err: &AiError) -> bool {
     match err {
-        AiError::Http(e) => e.is_timeout() || e.is_connect() || e.is_request() || e.is_body(),
+        AiError::Http(e) => {
+            e.is_timeout() || e.is_connect() || e.is_request() || e.is_body() || e.is_decode()
+        }
         AiError::ProviderStatus { status, .. } => {
             matches!(*status, 408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524 | 529)
         }
+        AiError::InvalidResponse(msg) => is_retryable_invalid_response(msg),
         _ => false,
     }
 }
@@ -734,5 +919,42 @@ mod tests {
             };
             assert!(!is_retryable(&err), "status {status} should not be retryable");
         }
+    }
+
+    #[test]
+    fn sanitize_chat_messages_preserves_subagent_report_after_answered_tool_calls() {
+        let msgs = vec![
+            ChatMessage::User {
+                content: "主任务".into(),
+            },
+            ChatMessage::Assistant {
+                content: String::new(),
+                reasoning: None,
+                reasoning_signature: None,
+                tool_calls: vec![ToolCallSpec {
+                    id: "call_read_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "a.txt"}),
+                }],
+            },
+            ChatMessage::ToolResult {
+                tool_call_id: "call_read_1".into(),
+                tool_name: "read_file".into(),
+                content: "file content".into(),
+                is_error: false,
+            },
+            ChatMessage::ToolResult {
+                tool_call_id: "subagent:report:ses_child:1".into(),
+                tool_name: "subagent_report".into(),
+                content: "[后台子助手完成] 排查完成".into(),
+                is_error: false,
+            },
+        ];
+        let sanitized = sanitize_chat_messages(&msgs);
+        assert_eq!(sanitized.len(), 4);
+        assert!(matches!(
+            &sanitized[3],
+            ChatMessage::User { content } if content.contains("排查完成")
+        ));
     }
 }

@@ -706,6 +706,20 @@ async fn run_turn_with_terminal_ui(
                     print!("{delta}");
                     let _ = io::stdout().flush();
                 }
+                SessionEvent::Retrying {
+                    session_id,
+                    next_attempt,
+                    max_attempts,
+                    delay_ms,
+                    error,
+                    ..
+                } if session_id == sid_filter => {
+                    println!(
+                        "\n[自动重试 {next_attempt}/{max_attempts}] 临时连接波动（{delay_ms}ms 后重试）：{error}"
+                    );
+                    printed_reasoning_header = false;
+                    printed_text_header = false;
+                }
                 SessionEvent::ToolCallStarted {
                     session_id,
                     tool_name,
@@ -729,10 +743,35 @@ async fn run_turn_with_terminal_ui(
                         None => println!("[工具{state}] {tool_name}"),
                     }
                 }
+                SessionEvent::WaitingForSubagents {
+                    session_id,
+                    active_count,
+                    subagents,
+                    ..
+                } if session_id == sid_filter && active_count > 0 => {
+                    let names = subagents
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    println!("\n[后台子助手] 正在等待 {active_count} 个后台子助手完成（{names}）...");
+                    printed_reasoning_header = false;
+                    printed_text_header = false;
+                }
                 SessionEvent::ApprovalRequested { approval }
-                    if approval.session_id == sid_filter =>
+                    if approval.session_id == sid_filter
+                        || orch_for_ui.is_descendant_of(&approval.session_id, &sid_filter) =>
                 {
-                    let summary = approval.summary.clone();
+                    let summary = if approval.session_id == sid_filter {
+                        approval.summary.clone()
+                    } else {
+                        let child_title = orch_for_ui
+                            .store()
+                            .get_session(&approval.session_id)
+                            .map(|s| s.title)
+                            .unwrap_or_else(|_| approval.session_id.clone());
+                        format!("[子助手: {child_title}] {}", approval.summary)
+                    };
                     let args = approval.arguments.clone();
                     let approved = tokio::task::spawn_blocking(move || {
                         println!("\n[需要你确认] {summary}");

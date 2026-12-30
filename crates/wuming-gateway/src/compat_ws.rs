@@ -142,7 +142,7 @@ async fn handle_compat_ws_inner(
     let event_pump = tokio::spawn(async move {
         let mut session_seqs: HashMap<String, (u64, u64)> = HashMap::new();
         let mut last_snapshot_sig: HashMap<String, (i64, String)> = HashMap::new();
-        let mut push_snapshot = |sid: &str, phase_hint: &str, force: bool| {
+        let mut push_snapshot = |sid: &str, phase_hint: &str, force: bool| -> Option<Value> {
             if let Ok(snap) = build_session_snapshot(&state_evt, sid, phase_hint) {
                 let rev = snap["revision"].as_i64().unwrap_or(0);
                 let actual_phase = snap["session"]["phase"]
@@ -151,7 +151,7 @@ async fn handle_compat_ws_inner(
                     .to_string();
                 let sig = (rev, actual_phase);
                 if !force && last_snapshot_sig.get(sid) == Some(&sig) {
-                    return;
+                    return None;
                 }
                 last_snapshot_sig.insert(sid.to_string(), sig);
                 let _ = out_evt.send(OutboundWs::Text(json!({
@@ -162,7 +162,9 @@ async fn handle_compat_ws_inner(
                         "snapshot": snap
                     }
                 })));
+                return Some(snap);
             }
+            None
         };
         loop {
             let evt = match events.recv().await {
@@ -191,6 +193,7 @@ async fn handle_compat_ws_inner(
                 SessionEvent::RunStarted { session_id, .. }
                 | SessionEvent::TextDelta { session_id, .. }
                 | SessionEvent::ReasoningDelta { session_id, .. }
+                | SessionEvent::Retrying { session_id, .. }
                 | SessionEvent::ToolCallStarted { session_id, .. }
                 | SessionEvent::ToolCallFinished { session_id, .. }
                 | SessionEvent::ApprovalResolved { session_id, .. }
@@ -199,9 +202,39 @@ async fn handle_compat_ws_inner(
                 | SessionEvent::ContextUpdated { session_id, .. }
                 | SessionEvent::RequestUsageRecorded { session_id, .. }
                 | SessionEvent::RunFinished { session_id, .. }
-                | SessionEvent::SessionTitleUpdated { session_id, .. } => session_id.clone(),
+                | SessionEvent::SessionTitleUpdated { session_id, .. }
+                | SessionEvent::WaitingForSubagents { session_id, .. } => session_id.clone(),
                 SessionEvent::ApprovalRequested { approval } => approval.session_id.clone(),
+                SessionEvent::SubagentStatusChanged {
+                    parent_session_id, ..
+                } => parent_session_id.clone(),
             };
+
+            if let SessionEvent::SubagentStatusChanged {
+                ref parent_session_id,
+                ref child_session_id,
+                ref name,
+                ref status,
+            } = evt
+            {
+                if attached_evt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(parent_session_id)
+                {
+                    let _ = out_evt.send(OutboundWs::Text(json!({
+                        "type": "progress",
+                        "event": {
+                            "type": "subagent.updated",
+                            "sessionId": parent_session_id,
+                            "subagentId": child_session_id,
+                            "name": name,
+                            "status": status
+                        }
+                    })));
+                }
+                continue;
+            }
 
             if matches!(&evt, SessionEvent::SessionTitleUpdated { .. }) {
                 let allowed = match &phone_evt {
@@ -250,6 +283,59 @@ async fn handle_compat_ws_inner(
                 }
             }
 
+            // Passthrough child approval events to ancestor sessions so a user watching
+            // the parent conversation can approve/deny background subagent actions directly.
+            if matches!(
+                &evt,
+                SessionEvent::ApprovalRequested { .. } | SessionEvent::ApprovalResolved { .. }
+            ) {
+                let ancestors = state_evt.orchestrator.ancestor_session_ids(&sid);
+                for anc_id in ancestors {
+                    let allowed_anc = match &phone_evt {
+                        None => true,
+                        Some(p) => state_evt
+                            .orchestrator
+                            .store()
+                            .get_session(&anc_id)
+                            .map(|s| p.workspace_ids.iter().any(|w| w == &s.workspace_id))
+                            .unwrap_or(false),
+                    };
+                    if !allowed_anc {
+                        continue;
+                    }
+                    let anc_phase = session_phase_str(&state_evt, &anc_id);
+                    let _ = out_evt.send(OutboundWs::Text(json!({
+                        "type": "event",
+                        "cursor": next_cursor(),
+                        "event": {
+                            "type": "session.phase.changed",
+                            "sessionId": anc_id,
+                            "phase": anc_phase
+                        }
+                    })));
+                    if attached_evt
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&anc_id)
+                    {
+                        push_snapshot(&anc_id, anc_phase, true);
+                        let _ = out_evt.send(OutboundWs::Text(json!({
+                            "type": "progress",
+                            "event": {
+                                "type": "subagent.updated",
+                                "sessionId": anc_id,
+                                "subagentId": sid,
+                                "status": if matches!(&evt, SessionEvent::ApprovalRequested { .. }) {
+                                    "awaiting_approval"
+                                } else {
+                                    "running"
+                                }
+                            }
+                        })));
+                    }
+                }
+            }
+
             if !attached_evt
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -261,7 +347,23 @@ async fn handle_compat_ws_inner(
             match evt {
                 SessionEvent::RunStarted { session_id, .. } => {
                     session_seqs.insert(session_id.clone(), (0, 0));
-                    push_snapshot(&session_id, "turn", true);
+                    if let Some(snap) = push_snapshot(&session_id, "turn", true) {
+                        if let Some(last_user) = snap["transcript"]
+                            .as_array()
+                            .and_then(|arr| arr.iter().rev().find(|it| it["type"] == "user"))
+                        {
+                            let _ = out_evt.send(OutboundWs::Text(json!({
+                                "type": "event",
+                                "cursor": next_cursor(),
+                                "event": {
+                                    "type": "session.item.upserted",
+                                    "sessionId": session_id,
+                                    "revision": snap["revision"],
+                                    "item": last_user
+                                }
+                            })));
+                        }
+                    }
                 }
                 SessionEvent::TextDelta {
                     session_id,
@@ -302,6 +404,33 @@ async fn handle_compat_ws_inner(
                             "contentIndex": 0,
                             "kind": "thinking",
                             "delta": delta
+                        }
+                    })));
+                }
+                SessionEvent::Retrying {
+                    session_id,
+                    run_id,
+                    attempt,
+                    next_attempt,
+                    max_attempts,
+                    delay_ms,
+                    failure_kind,
+                    error,
+                } => {
+                    let entry = session_seqs.entry(session_id.clone()).or_insert((0, 0));
+                    entry.1 += 1;
+                    let _ = out_evt.send(OutboundWs::Text(json!({
+                        "type": "progress",
+                        "event": {
+                            "type": "run.retrying",
+                            "sessionId": session_id,
+                            "operationId": run_id,
+                            "attempt": attempt,
+                            "nextAttempt": next_attempt,
+                            "maxAttempts": max_attempts,
+                            "delayMs": delay_ms,
+                            "failureKind": failure_kind,
+                            "error": error
                         }
                     })));
                 }
@@ -371,7 +500,39 @@ async fn handle_compat_ws_inner(
                     };
                     push_snapshot(&session_id, phase_hint, false);
                 }
+                SessionEvent::WaitingForSubagents {
+                    session_id,
+                    run_id,
+                    active_count,
+                    subagents,
+                } => {
+                    if active_count > 0 {
+                        let entry = session_seqs.entry(session_id.clone()).or_insert((0, 0));
+                        entry.1 += 1;
+                        let phase_hint = session_phase_str(&state_evt, &session_id);
+                        push_snapshot(&session_id, phase_hint, false);
+                    }
+                    let _ = out_evt.send(OutboundWs::Text(json!({
+                        "type": "progress",
+                        "event": {
+                            "type": "subagent.waiting",
+                            "sessionId": session_id,
+                            "operationId": run_id,
+                            "activeCount": active_count,
+                            "subagents": subagents
+                        }
+                    })));
+                }
                 SessionEvent::RunFinished { session_id, .. } => {
+                    let _ = out_evt.send(OutboundWs::Text(json!({
+                        "type": "progress",
+                        "event": {
+                            "type": "subagent.waiting",
+                            "sessionId": session_id,
+                            "activeCount": 0,
+                            "subagents": []
+                        }
+                    })));
                     push_snapshot(&session_id, "idle", true);
                 }
                 _ => {}
@@ -1863,7 +2024,8 @@ async fn dispatch_command(
                 }
             }
 
-            let is_busy = state.orchestrator.is_session_active(&sid);
+            let is_busy = state.orchestrator.is_session_active(&sid)
+                || state.is_turn_drain_active(&sid);
             let is_team_launch =
                 prompt.trim_start().starts_with("/team") || skill_ids.iter().any(|id| id == "team");
             if !is_busy && !is_team_launch {
@@ -1873,23 +2035,15 @@ async fn dispatch_command(
                     .await
                     .map_err(|e| ("invalid_request", e.to_string()))?;
             }
-            if is_busy && (kind == "turn.follow_up" || kind == "turn.steer") {
-                let mode = if kind == "turn.steer" { "steer" } else { "follow_up" };
-                let _ = store.enqueue_followup(&sid, mode, &content);
-                return Ok(json!({
-                    "type": "turn.accepted",
-                    "sessionId": sid,
-                    "revision": s.revision,
-                    "queue": mode
-                }));
-            }
-
-            spawn_turn_with_queue_drain(state.clone(), sid.clone(), prompt, image_ids, skill_ids);
-            let queue = match kind {
-                "turn.steer" => "steer",
-                "turn.follow_up" => "follow_up",
-                _ => "active",
-            };
+            let queue = start_or_enqueue_turn(
+                state.clone(),
+                sid.clone(),
+                kind,
+                prompt,
+                image_ids,
+                skill_ids,
+                &content,
+            );
             let result = json!({
                 "type": "turn.accepted",
                 "sessionId": sid,
@@ -1910,16 +2064,31 @@ async fn dispatch_command(
             if phone_principal.is_some() {
                 ensure_phone_session(store, phone_principal, sid)?;
             }
+            {
+                let mut drains = state.turn_drains.lock().unwrap_or_else(|e| e.into_inner());
+                if drains.active_sessions.contains(sid)
+                    || state.orchestrator.is_session_active(sid)
+                {
+                    drains.stop_requested.insert(sid.to_string());
+                }
+            }
+            // Return any unstarted steer items back to follow_up so Stop pauses cleanly
+            // without losing the user's queued message or auto-starting it.
+            let _ = store.demote_queued_steers_to_followup(sid);
             let _ = state.orchestrator.cancel_session_cascade(sid);
             let rev = store.get_session(sid).map(|s| s.revision).unwrap_or(0);
             Ok(json!({ "type": "turn.abort_requested", "sessionId": sid, "revision": rev }))
         }
         "turn.queue.list" => {
             let sid = cmd["sessionId"].as_str().unwrap_or("");
+            if phone_principal.is_some() {
+                ensure_phone_session(store, phone_principal, sid)?;
+            }
             let entries: Vec<Value> = store
                 .list_queued_followups(sid)
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|q| q.mode != "steer")
                 .map(|q| {
                     json!({
                         "id": q.id,
@@ -1937,6 +2106,9 @@ async fn dispatch_command(
         }
         "turn.queue.update" => {
             let sid = cmd["sessionId"].as_str().unwrap_or("");
+            if phone_principal.is_some() {
+                ensure_phone_session(store, phone_principal, sid)?;
+            }
             let op_id = cmd["operationId"].as_str().unwrap_or("");
             let text = cmd["text"].as_str().unwrap_or("");
             store
@@ -1946,18 +2118,29 @@ async fn dispatch_command(
         }
         "turn.queue.delete" => {
             let sid = cmd["sessionId"].as_str().unwrap_or("");
+            if phone_principal.is_some() {
+                ensure_phone_session(store, phone_principal, sid)?;
+            }
             let op_id = cmd["operationId"].as_str().unwrap_or("");
             let _ = store.delete_queued_followup(sid, op_id);
             Ok(json!({ "type": "turn.queue.changed", "sessionId": sid }))
         }
         "turn.queue.send_now" => {
             let sid = cmd["sessionId"].as_str().unwrap_or("").to_string();
-            let op_id = cmd["operationId"].as_str().unwrap_or("");
-            if let Ok(Some(entry)) = store.delete_queued_followup(&sid, op_id) {
-                let (prompt, image_ids) = extract_prompt_and_artifacts(store, &entry.content);
-                let _ = state.orchestrator.cancel_session_run(&sid);
-                spawn_turn_with_queue_drain(state.clone(), sid.clone(), prompt, image_ids, vec![]);
+            if phone_principal.is_some() {
+                ensure_phone_session(store, phone_principal, &sid)?;
             }
+            let op_id = cmd["operationId"].as_str().unwrap_or("");
+            attached.lock().unwrap().insert(sid.clone());
+            store
+                .promote_queued_followup_to_steer(&sid, op_id)
+                .map_err(|_| ("conflict", "该任务已开始、已删除或已被修改，请刷新队列".into()))?;
+            {
+                let mut drains = state.turn_drains.lock().unwrap_or_else(|e| e.into_inner());
+                drains.stop_requested.remove(&sid);
+            }
+            let _ = state.orchestrator.cancel_session_cascade(&sid);
+            ensure_session_drain_running(state.clone(), sid.clone());
             Ok(json!({ "type": "turn.queue.changed", "sessionId": sid }))
         }
         "background.list" => {
@@ -2528,7 +2711,7 @@ async fn dispatch_command(
                 { "name": "skill_delete", "label": "删除自定义技能", "description": "卸载用户创建的自定义技能（不影响系统内置技能）", "category": "agent", "status": "ready", "backend": "wuming-skills (Rust)", "risk": "medium", "sandboxModes": ["read_only", "workspace_write", "unrestricted"] },
                 { "name": "artifact_read", "label": "读取完整附件", "description": "按行号或关键词读取被截断保存的完整输出附件", "category": "filesystem", "status": "ready", "backend": "wuming-store (Rust)", "risk": "low", "sandboxModes": ["read_only", "workspace_write", "unrestricted"] },
                 { "name": "automation_manage", "label": "定时任务管理", "description": "在对话中查看、创建、暂停、恢复或删除后台定时任务", "category": "agent", "status": "ready", "backend": "wuming-orchestrator (Rust)", "risk": "medium", "sandboxModes": ["read_only", "workspace_write", "unrestricted"] },
-                { "name": "subagent_spawn", "label": "子任务委派", "description": "派发最多三层嵌套子会话独立执行", "category": "agent", "status": "ready", "backend": "wuming-orchestrator (Rust)", "risk": "medium", "sandboxModes": ["read_only", "workspace_write", "unrestricted"] },
+                { "name": "subagent_spawn", "label": "后台子代理", "description": "默认后台异步派发子会话执行（最多 4 并发），支持写范围防撞排队与完成后自动唤醒接续", "category": "agent", "status": "ready", "backend": "wuming-orchestrator (Rust)", "risk": "medium", "sandboxModes": ["read_only", "workspace_write", "unrestricted"] },
                 { "name": "AgentTemplates", "label": "角色模板列表", "description": "查看当前项目可用的 Agent 团队角色模板", "category": "agent", "status": "ready", "backend": "AgentTeamService (Rust)", "risk": "low", "sandboxModes": ["read_only", "workspace_write", "unrestricted"] },
                 { "name": "TeamCreate", "label": "创建协作团队", "description": "启动独立的项目级 Agent Team 与共享任务板", "category": "agent", "status": "ready", "backend": "AgentTeamService (Rust)", "risk": "medium", "sandboxModes": ["read_only", "workspace_write", "unrestricted"] },
                 { "name": "Agent", "label": "创建团队成员", "description": "由负责人按需创建持久化的团队成员会话", "category": "agent", "status": "ready", "backend": "AgentTeamService (Rust)", "risk": "medium", "sandboxModes": ["read_only", "workspace_write", "unrestricted"] },
@@ -2962,15 +3145,44 @@ async fn dispatch_command(
                         .as_ref()
                         .map(|x| json!({ "provider": model_provider_label(x), "id": x.model_id }))
                         .unwrap_or_else(|| json!({ "provider": "demo", "id": "demo" }));
-                    json!({
+                    let latest_run = store.list_runs(&c.id, 1).ok().and_then(|mut v| v.pop());
+                    let child_pending_approvals: Vec<Value> = store
+                        .list_pending_approvals(&c.id)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|a| approval_to_wire(a, &c.workspace_id))
+                        .collect();
+                    let status_str = if !child_pending_approvals.is_empty() {
+                        "awaiting_approval"
+                    } else if let Some(bg_status) = state.orchestrator.bg_subagent_status(&c.id) {
+                        bg_status
+                    } else if state.orchestrator.is_session_active(&c.id) {
+                        "running"
+                    } else if let Some(ref r) = latest_run {
+                        match r.status {
+                            wuming_protocol::RunStatus::Completed => "completed",
+                            wuming_protocol::RunStatus::Failed => "failed",
+                            wuming_protocol::RunStatus::Cancelled
+                            | wuming_protocol::RunStatus::Interrupted => "cancelled",
+                            wuming_protocol::RunStatus::Running
+                            | wuming_protocol::RunStatus::Queued => "running",
+                        }
+                    } else {
+                        "completed"
+                    };
+                    let task_text = store
+                        .first_user_prompt(&c.id)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| c.title.clone());
+                    let mut sub_obj = json!({
                         "id": c.id,
                         "parentSessionId": sid,
                         "sessionId": c.id,
-                        "operationId": c.id,
+                        "operationId": latest_run.as_ref().map(|r| r.id.clone()).unwrap_or_else(|| c.id.clone()),
                         "name": c.title,
-                        "task": c.title,
+                        "task": task_text,
                         "depth": c.depth.clamp(1, 3),
-                        "status": "completed",
+                        "status": status_str,
                         "createdAt": c.created_at.timestamp_millis(),
                         "updatedAt": c.updated_at.timestamp_millis(),
                         "model": mref,
@@ -2984,8 +3196,12 @@ async fn dispatch_command(
                             c.total_cache_write_tokens,
                             c.spent_usd,
                         ),
-                        "pendingApprovals": []
-                    })
+                        "pendingApprovals": child_pending_approvals
+                    });
+                    if let Some(ref src_tc) = c.source_tool_call_id {
+                        sub_obj["sourceToolCallId"] = json!(src_tc);
+                    }
+                    sub_obj
                 })
                 .collect();
             Ok(json!({
@@ -3007,6 +3223,23 @@ async fn dispatch_command(
                 .await
                 .map_err(err_bad)?;
             let c = store.get_session(&child_id).map_err(err_internal)?;
+            let m = store
+                .get_model(&c.model_profile_id)
+                .ok()
+                .or_else(|| store.get_default_model().ok());
+            let mref = m
+                .as_ref()
+                .map(|x| json!({ "provider": model_provider_label(x), "id": x.model_id }))
+                .unwrap_or_else(|| json!({ "provider": "demo", "id": "demo" }));
+            let status_str = match run.status {
+                wuming_protocol::RunStatus::Completed => "completed",
+                wuming_protocol::RunStatus::Failed => "failed",
+                wuming_protocol::RunStatus::Cancelled
+                | wuming_protocol::RunStatus::Interrupted => "cancelled",
+                wuming_protocol::RunStatus::Running | wuming_protocol::RunStatus::Queued => {
+                    "running"
+                }
+            };
             let now = Utc::now().timestamp_millis();
             Ok(json!({
                 "type": "subagent.created",
@@ -3018,10 +3251,10 @@ async fn dispatch_command(
                     "name": name,
                     "task": task,
                     "depth": c.depth.clamp(1, 3),
-                    "status": "completed",
+                    "status": status_str,
                     "createdAt": c.created_at.timestamp_millis(),
                     "updatedAt": now,
-                    "model": { "provider": "demo", "id": "demo" },
+                    "model": mref,
                     "thinkingLevel": c.thinking_level.as_str(),
                     "sandboxMode": c.sandbox_policy.as_str(),
                     "approvalPolicy": c.approval_policy.as_str(),
@@ -4392,12 +4625,23 @@ fn build_session_snapshot(state: &GatewayState, session_id: &str, phase_hint: &s
         .into_iter()
         .filter_map(|it| transcript_to_wire(it, &mref, &tool_inputs, &user_artifacts))
         .collect();
-    let pending_approvals: Vec<Value> = store
+    let mut pending_approvals: Vec<Value> = store
         .list_pending_approvals(&s.id)
         .unwrap_or_default()
         .iter()
         .map(|a| approval_to_wire(a, &s.workspace_id))
         .collect();
+    for (child_name, child_approval) in state.orchestrator.list_descendant_pending_approvals(&s.id)
+    {
+        let mut wire = approval_to_wire(&child_approval, &s.workspace_id);
+        let prefix = format!("[子助手: {child_name}] ");
+        let orig_summary = wire["summary"].as_str().unwrap_or("").to_string();
+        if !orig_summary.starts_with(&prefix) {
+            wire["summary"] = Value::String(format!("{prefix}{orig_summary}"));
+        }
+        wire["subagentName"] = Value::String(child_name);
+        pending_approvals.push(wire);
+    }
     let queued = store.list_queued_followups(&s.id).unwrap_or_default();
     let steer_count = queued.iter().filter(|q| q.mode == "steer").count();
     let followup_count = queued.iter().filter(|q| q.mode != "steer").count();
@@ -4647,7 +4891,12 @@ fn transcript_to_wire(
                 .get(&tool_call_id)
                 .cloned()
                 .unwrap_or_else(|| {
-                    if tool_name == "team_start" {
+                    if tool_name == "subagent_report" {
+                        item.prompt_context
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                            .unwrap_or_else(|| json!({}))
+                    } else if tool_name == "team_start" {
                         serde_json::from_str::<Value>(&item.content)
                             .ok()
                             .and_then(|v| {
@@ -4954,6 +5203,10 @@ fn session_phase_str(state: &GatewayState, session_id: &str) -> &'static str {
         .list_pending_approvals(session_id)
         .unwrap_or_default()
         .is_empty()
+        || !state
+            .orchestrator
+            .list_descendant_pending_approvals(session_id)
+            .is_empty()
     {
         "awaiting_approval"
     } else if state.orchestrator.is_session_active(session_id) {
@@ -4963,55 +5216,196 @@ fn session_phase_str(state: &GatewayState, session_id: &str) -> &'static str {
     }
 }
 
-fn spawn_turn_with_queue_drain(
+struct ActiveDrainGuard {
+    drains: Arc<Mutex<crate::TurnDrainCoordinator>>,
+    session_id: String,
+    released: bool,
+}
+
+impl ActiveDrainGuard {
+    fn new(drains: Arc<Mutex<crate::TurnDrainCoordinator>>, session_id: String) -> Self {
+        Self {
+            drains,
+            session_id,
+            released: false,
+        }
+    }
+
+    fn mark_released(&mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for ActiveDrainGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let mut drains = self.drains.lock().unwrap_or_else(|e| e.into_inner());
+        drains.active_sessions.remove(&self.session_id);
+        drains.stop_requested.remove(&self.session_id);
+    }
+}
+
+fn start_or_enqueue_turn(
     state: GatewayState,
     sid: String,
-    initial_prompt: String,
-    initial_images: Vec<String>,
-    initial_skills: Vec<String>,
+    kind: &str,
+    prompt: String,
+    image_ids: Vec<String>,
+    skill_ids: Vec<String>,
+    content: &Value,
+) -> &'static str {
+    let mut should_interrupt = false;
+    let mut start_initial = false;
+    let queue = {
+        let mut drains = state.turn_drains.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = drains.active_sessions.contains(&sid)
+            || state.orchestrator.is_session_active(&sid);
+        if busy {
+            let mode = if kind == "turn.steer" {
+                "steer"
+            } else {
+                "follow_up"
+            };
+            let _ = state.orchestrator.store().enqueue_followup(&sid, mode, content);
+            if mode == "steer" {
+                drains.stop_requested.remove(&sid);
+                should_interrupt = true;
+            }
+            mode
+        } else {
+            drains.stop_requested.remove(&sid);
+            drains.active_sessions.insert(sid.clone());
+            start_initial = true;
+            match kind {
+                "turn.steer" => "steer",
+                "turn.follow_up" => "follow_up",
+                _ => "active",
+            }
+        }
+    };
+
+    if start_initial {
+        run_session_drain_loop(state, sid, Some((prompt, image_ids, skill_ids)));
+    } else {
+        if should_interrupt {
+            let _ = state.orchestrator.cancel_session_cascade(&sid);
+        }
+        ensure_session_drain_running(state, sid);
+    }
+    queue
+}
+
+fn ensure_session_drain_running(state: GatewayState, sid: String) {
+    let should_spawn = {
+        let mut drains = state.turn_drains.lock().unwrap_or_else(|e| e.into_inner());
+        if drains.active_sessions.contains(&sid) {
+            false
+        } else {
+            drains.stop_requested.remove(&sid);
+            drains.active_sessions.insert(sid.clone());
+            true
+        }
+    };
+    if should_spawn {
+        run_session_drain_loop(state, sid, None);
+    }
+}
+
+fn run_session_drain_loop(
+    state: GatewayState,
+    sid: String,
+    initial: Option<(String, Vec<String>, Vec<String>)>,
 ) {
     tokio::spawn(async move {
-        let mut next_prompt = initial_prompt;
-        let mut next_images = initial_images;
-        let mut next_skills = initial_skills;
+        let mut drain_guard = ActiveDrainGuard::new(state.turn_drains.clone(), sid.clone());
+        let mut pending = initial;
         loop {
-            if let Err(err) = state
-                .orchestrator
-                .run_turn_with_options(&sid, &next_prompt, &next_images, &next_skills)
-                .await
-            {
-                let err_msg = format!(
-                    "无法执行本次请求：{err}\n\n请检查当前项目目录是否仍存在，以及「设置 → 模型」或「官方直登」配置是否有效。"
-                );
-                tracing::warn!(session_id = %sid, error = %err, "turn execution failed before completion");
-                let _ = state
-                    .orchestrator
-                    .store()
-                    .append_transcript_item(wuming_store::NewTranscriptItem {
-                        session_id: sid.clone(),
-                        run_id: None,
-                        role: TranscriptRole::Assistant,
-                        content: err_msg.clone(),
-                        prompt_context: None,
-                        reasoning: None,
-                        reasoning_signature: None,
-                        tool_calls: vec![],
-                        tool_call_id: None,
-                        tool_name: None,
-                        is_error: true,
-                        artifact_id: None,
-                    });
-                state.orchestrator.record_pre_run_failure(&sid, &err_msg);
-            }
-            match state.orchestrator.store().pop_next_followup(&sid) {
-                Ok(Some(queued)) => {
-                    let (p, imgs) =
-                        extract_prompt_and_artifacts(state.orchestrator.store(), &queued.content);
-                    next_prompt = p;
-                    next_images = imgs;
-                    next_skills = vec![];
+            if let Some((next_prompt, next_images, next_skills)) = pending.take() {
+                // Close any tiny race where `turn.abort` arrived before the turn started.
+                let aborted_before_start = {
+                    let mut drains = state.turn_drains.lock().unwrap_or_else(|e| e.into_inner());
+                    if drains.stop_requested.remove(&sid) {
+                        drains.active_sessions.remove(&sid);
+                        drain_guard.mark_released();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if aborted_before_start {
+                    break;
                 }
-                _ => break,
+
+                match state
+                    .orchestrator
+                    .run_turn_with_options(&sid, &next_prompt, &next_images, &next_skills)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(wuming_orchestrator::OrchestratorError::Ai(
+                        wuming_ai::AiError::Cancelled,
+                    )) => {
+                        tracing::debug!(session_id = %sid, "turn cancelled before model execution");
+                    }
+                    Err(err) => {
+                        let err_msg = format!(
+                            "无法执行本次请求：{err}\n\n请检查当前项目目录是否仍存在，以及「设置 → 模型」或「官方直登」配置是否有效。"
+                        );
+                        tracing::warn!(session_id = %sid, error = %err, "turn execution failed before completion");
+                        let _ = state
+                            .orchestrator
+                            .store()
+                            .append_transcript_item(wuming_store::NewTranscriptItem {
+                                session_id: sid.clone(),
+                                run_id: None,
+                                role: TranscriptRole::Assistant,
+                                content: err_msg.clone(),
+                                prompt_context: None,
+                                reasoning: None,
+                                reasoning_signature: None,
+                                tool_calls: vec![],
+                                tool_call_id: None,
+                                tool_name: None,
+                                is_error: true,
+                                artifact_id: None,
+                            });
+                        state.orchestrator.record_pre_run_failure(&sid, &err_msg);
+                    }
+                }
+            }
+
+            // Atomically decide whether to pop the next queued entry or exit the drain loop
+            // so concurrent `turn.follow_up` / `turn.queue.send_now` / `turn.abort` calls
+            // can never race or lose wakeups.
+            let next_item = {
+                let mut drains = state.turn_drains.lock().unwrap_or_else(|e| e.into_inner());
+                if drains.stop_requested.remove(&sid) {
+                    drains.active_sessions.remove(&sid);
+                    drain_guard.mark_released();
+                    None
+                } else {
+                    match state.orchestrator.store().pop_next_followup(&sid) {
+                        Ok(Some(queued)) => {
+                            let (p, imgs) = extract_prompt_and_artifacts(
+                                state.orchestrator.store(),
+                                &queued.content,
+                            );
+                            Some((p, imgs, vec![]))
+                        }
+                        _ => {
+                            drains.active_sessions.remove(&sid);
+                            drain_guard.mark_released();
+                            None
+                        }
+                    }
+                }
+            };
+
+            match next_item {
+                Some(next) => pending = Some(next),
+                None => break,
             }
         }
     });
@@ -5341,5 +5735,47 @@ mod tests {
             clean_model_display_name("主力模型", &profile),
             "主力模型"
         );
+    }
+
+    #[test]
+    fn transcript_to_wire_hydrates_subagent_report_metadata_from_prompt_context() {
+        let now = Utc::now();
+        let meta = json!({
+            "name": "后端排查",
+            "sessionId": "ses_child_99",
+            "status": "completed",
+            "elapsedMs": 4200,
+            "readOnly": true
+        });
+        let item = TranscriptItem {
+            id: "itm_sub_rep_1".into(),
+            session_id: "sess_1".into(),
+            run_id: Some("run_1".into()),
+            seq: 5,
+            role: TranscriptRole::Tool,
+            content: "[后台子助手完成] 后端排查 (ses_child_99)\n定位到根因".into(),
+            prompt_context: Some(meta.to_string()),
+            reasoning: None,
+            reasoning_signature: None,
+            tool_calls: vec![],
+            tool_call_id: Some("subagent:report:ses_child_99:1".into()),
+            tool_name: Some("subagent_report".into()),
+            is_error: false,
+            artifact_id: None,
+            created_at: now,
+        };
+        let wire = transcript_to_wire(
+            item,
+            &json!({ "provider": "demo", "id": "demo" }),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("subagent_report should serialize");
+        assert_eq!(wire["type"], "tool");
+        assert_eq!(wire["toolName"], "subagent_report");
+        assert_eq!(wire["input"]["name"], "后端排查");
+        assert_eq!(wire["input"]["sessionId"], "ses_child_99");
+        assert_eq!(wire["input"]["elapsedMs"], 4200);
+        assert_eq!(wire["input"]["readOnly"], true);
     }
 }

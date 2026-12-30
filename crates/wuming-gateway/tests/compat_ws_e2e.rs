@@ -565,3 +565,469 @@ async fn custom_model_two_step_discover_set_preserves_api_key_and_replaces_demo(
     gw_server.abort();
     ai_server.abort();
 }
+
+#[tokio::test]
+async fn compat_ws_send_now_interrupts_active_command_and_abort_pauses_queue() {
+    use axum::{
+        http::HeaderMap,
+        response::{IntoResponse, Response},
+        routing::post,
+        Json, Router,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use std::time::Duration;
+
+    let observed_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_prompts_srv = observed_prompts.clone();
+    let call_counter = Arc::new(AtomicUsize::new(0));
+    let call_counter_srv = call_counter.clone();
+
+    #[cfg(windows)]
+    let slow_cmd = "Start-Sleep -Seconds 20";
+    #[cfg(not(windows))]
+    let slow_cmd = "sleep 20";
+
+    let mock_ai = Router::new().route(
+        "/v1/chat/completions",
+        post(move |_headers: HeaderMap, Json(body): Json<Value>| {
+            let observed = observed_prompts_srv.clone();
+            let counter = call_counter_srv.clone();
+            async move {
+                let last_user = body["messages"]
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter()
+                            .rev()
+                            .find(|m| m["role"] == "user")
+                            .and_then(|m| m["content"].as_str())
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                let seq = counter.fetch_add(1, Ordering::SeqCst);
+                observed.lock().unwrap().push(last_user.clone());
+
+                let sse = if last_user.contains("启动服务") {
+                    let args_str = serde_json::to_string(&json!({
+                        "command": slow_cmd,
+                        "timeout_secs": 30
+                    }))
+                    .unwrap();
+                    let chunk = json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": format!("call_slow_{seq}"),
+                                    "type": "function",
+                                    "function": {
+                                        "name": "run_command",
+                                        "arguments": args_str
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    });
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                } else {
+                    let reply = format!("已收到：{last_user}");
+                    let chunk = json!({
+                        "choices": [{
+                            "delta": { "content": reply },
+                            "finish_reason": "stop"
+                        }]
+                    });
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                };
+
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(sse))
+                    .unwrap()
+                    .into_response()
+            }
+        }),
+    );
+
+    let ai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_addr = ai_listener.local_addr().unwrap();
+    let ai_server = tokio::spawn(async move {
+        axum::serve(ai_listener, mock_ai).await.unwrap();
+    });
+
+    let data = tempdir().unwrap();
+    let ws_dir = tempdir().unwrap();
+    let (store, _) = Store::open(data.path()).unwrap();
+    let ws_rec = store.ensure_workspace(ws_dir.path(), Some("queue-proj")).unwrap();
+    let orch = Orchestrator::new(store);
+    let token = "queue-test-token".to_string();
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let state = GatewayState::new(orch, token.clone(), gw_addr.port());
+    let gw_server = tokio::spawn(async move {
+        axum::serve(gw_listener, build_router(state)).await.unwrap();
+    });
+
+    let encoded = URL_SAFE_NO_PAD.encode(token.as_bytes());
+    let subproto = format!("wuming.bearer.{encoded}");
+    let mut req = format!("ws://{gw_addr}/api/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Sec-WebSocket-Protocol", subproto.parse().unwrap());
+    let (mut ws, _) = connect_async(req).await.unwrap();
+
+    async fn rpc_and_collect<S>(ws: &mut S, req_id: &str, command: Value, events: &mut Vec<Value>) -> Value
+    where
+        S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error>
+            + StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + Unpin,
+    {
+        ws.send(Message::Text(
+            json!({
+                "type": "request",
+                "requestId": req_id,
+                "idempotencyKey": req_id,
+                "command": command
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("RPC response timed out");
+            if let Some(Ok(Message::Text(t))) = next {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "response" && v["requestId"] == req_id {
+                    assert_eq!(v["ok"], true, "RPC {req_id} failed: {v}");
+                    return v["result"].clone();
+                } else {
+                    events.push(v);
+                }
+            }
+        }
+    }
+
+    let mut events = Vec::new();
+    let _ = rpc_and_collect(
+        &mut ws,
+        "m1",
+        json!({
+            "type": "model.custom.set",
+            "config": {
+                "provider": "mock-openai",
+                "id": "mock-model",
+                "name": "mock-model",
+                "api": "openai-completions",
+                "baseUrl": format!("http://{ai_addr}/v1"),
+                "apiKey": "sk-mock",
+                "input": ["text"],
+                "contextWindow": 128000,
+                "maxOutputTokens": 4096
+            }
+        }),
+        &mut events,
+    )
+    .await;
+
+    let created = rpc_and_collect(
+        &mut ws,
+        "s1",
+        json!({
+            "type": "session.create",
+            "workspaceId": ws_rec.id,
+            "name": "队列打断测试",
+            "model": { "provider": "mock-openai", "id": "mock-model" },
+            "thinkingLevel": "off",
+            "sandboxMode": "workspace_write",
+            "approvalPolicy": "never"
+        }),
+        &mut events,
+    )
+    .await;
+    let sid = created["snapshot"]["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // --- Part 1: send_now interrupts running slow command, displays message, runs ahead of earlier follow-up ---
+    let _ = rpc_and_collect(
+        &mut ws,
+        "p1",
+        json!({
+            "type": "turn.prompt",
+            "sessionId": sid,
+            "content": [{ "type": "text", "text": "启动服务1" }]
+        }),
+        &mut events,
+    )
+    .await;
+
+    // Wait until tool.started arrives for run_command
+    let wait_tool_started = async |ws: &mut tokio_tungstenite::WebSocketStream<_>, events: &mut Vec<Value>| {
+        if events.iter().any(|e| e["type"] == "progress" && e["event"]["type"] == "tool.started") {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+            {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                let hit = v["type"] == "progress" && v["event"]["type"] == "tool.started";
+                events.push(v);
+                if hit {
+                    return;
+                }
+            }
+        }
+        panic!("timed out waiting for tool.started");
+    };
+    wait_tool_started(&mut ws, &mut events).await;
+
+    // Queue two follow-ups while the slow command is running
+    let _ = rpc_and_collect(
+        &mut ws,
+        "q1",
+        json!({
+            "type": "turn.follow_up",
+            "sessionId": sid,
+            "content": [{ "type": "text", "text": "稍后再看" }]
+        }),
+        &mut events,
+    )
+    .await;
+    let _ = rpc_and_collect(
+        &mut ws,
+        "q2",
+        json!({
+            "type": "turn.follow_up",
+            "sessionId": sid,
+            "content": [{ "type": "text", "text": "咋回事" }]
+        }),
+        &mut events,
+    )
+    .await;
+
+    let qlist = rpc_and_collect(
+        &mut ws,
+        "ql1",
+        json!({ "type": "turn.queue.list", "sessionId": sid }),
+        &mut events,
+    )
+    .await;
+    let entries = qlist["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let urgent_id = entries[1]["id"].as_str().unwrap().to_string();
+
+    // Click "立即发送（打断）" on "咋回事" (the second queued item)
+    let send_now_started = std::time::Instant::now();
+    let changed = rpc_and_collect(
+        &mut ws,
+        "sn1",
+        json!({
+            "type": "turn.queue.send_now",
+            "sessionId": sid,
+            "operationId": urgent_id
+        }),
+        &mut events,
+    )
+    .await;
+    assert_eq!(changed["type"], "turn.queue.changed");
+
+    // Immediately after send_now, turn.queue.list should hide the promoted steer entry
+    let qlist_after = rpc_and_collect(
+        &mut ws,
+        "ql2",
+        json!({ "type": "turn.queue.list", "sessionId": sid }),
+        &mut events,
+    )
+    .await;
+    assert_eq!(qlist_after["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(qlist_after["entries"][0]["content"][0]["text"], "稍后再看");
+
+    // Wait until both "咋回事" and "稍后再看" finish and appear in the WS snapshot
+    let mut final_snap: Option<Value> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(Message::Text(t)))) =
+            tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+        {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "event" && v["event"]["type"] == "session.snapshot" {
+                let snap = v["event"]["snapshot"].clone();
+                let transcript = snap["transcript"].as_array().cloned().unwrap_or_default();
+                let has_later_reply = transcript.iter().any(|it| {
+                    it["type"] == "assistant"
+                        && it["content"]
+                            .as_array()
+                            .map(|c| {
+                                c.iter().any(|p| {
+                                    p["text"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .contains("已收到：稍后再看")
+                                })
+                            })
+                            .unwrap_or(false)
+                });
+                if snap["session"]["phase"] == "idle" && has_later_reply {
+                    final_snap = Some(snap);
+                    break;
+                }
+            }
+        }
+    }
+    let elapsed_send_now = send_now_started.elapsed();
+    let snap = final_snap.expect("send_now did not interrupt and display promoted message in time");
+    assert!(
+        elapsed_send_now < Duration::from_secs(8),
+        "send_now took too long ({:?}); active command was not interrupted promptly",
+        elapsed_send_now
+    );
+
+    // Verify order: "咋回事" must appear & run BEFORE "稍后再看"
+    let user_texts: Vec<String> = snap["transcript"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["type"] == "user")
+        .map(|it| it["content"][0]["text"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(user_texts, vec!["启动服务1", "咋回事", "稍后再看"]);
+    let prompts_seen = observed_prompts.lock().unwrap().clone();
+    assert_eq!(prompts_seen, vec!["启动服务1", "咋回事", "稍后再看"]);
+
+    // --- Part 2: turn.abort stops running slow command promptly and does NOT auto-run queued follow-up ---
+    events.clear();
+    let _ = rpc_and_collect(
+        &mut ws,
+        "p2",
+        json!({
+            "type": "turn.prompt",
+            "sessionId": sid,
+            "content": [{ "type": "text", "text": "启动服务2" }]
+        }),
+        &mut events,
+    )
+    .await;
+    wait_tool_started(&mut ws, &mut events).await;
+
+    let _ = rpc_and_collect(
+        &mut ws,
+        "q3",
+        json!({
+            "type": "turn.follow_up",
+            "sessionId": sid,
+            "content": [{ "type": "text", "text": "停止后不要自动发" }]
+        }),
+        &mut events,
+    )
+    .await;
+
+    let abort_started = std::time::Instant::now();
+    let aborted = rpc_and_collect(
+        &mut ws,
+        "ab1",
+        json!({ "type": "turn.abort", "sessionId": sid }),
+        &mut events,
+    )
+    .await;
+    assert_eq!(aborted["type"], "turn.abort_requested");
+
+    // Wait for session.snapshot with phase == idle
+    let mut saw_idle = false;
+    let abort_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < abort_deadline {
+        if let Ok(Some(Ok(Message::Text(t)))) =
+            tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+        {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "event"
+                && v["event"]["type"] == "session.snapshot"
+                && v["event"]["snapshot"]["session"]["phase"] == "idle"
+            {
+                saw_idle = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_idle, "turn.abort did not return session to idle promptly");
+    assert!(
+        abort_started.elapsed() < Duration::from_secs(6),
+        "turn.abort took too long: {:?}",
+        abort_started.elapsed()
+    );
+
+    // Give a brief settle window and confirm queued follow-up stayed paused in queue
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let qlist_paused = rpc_and_collect(
+        &mut ws,
+        "ql3",
+        json!({ "type": "turn.queue.list", "sessionId": sid }),
+        &mut events,
+    )
+    .await;
+    let paused_entries = qlist_paused["entries"].as_array().unwrap();
+    assert_eq!(paused_entries.len(), 1);
+    assert_eq!(paused_entries[0]["content"][0]["text"], "停止后不要自动发");
+
+    // Clicking send_now while idle still dispatches the paused entry cleanly
+    let paused_id = paused_entries[0]["id"].as_str().unwrap().to_string();
+    let _ = rpc_and_collect(
+        &mut ws,
+        "sn2",
+        json!({
+            "type": "turn.queue.send_now",
+            "sessionId": sid,
+            "operationId": paused_id
+        }),
+        &mut events,
+    )
+    .await;
+    let mut saw_resumed = false;
+    let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < resume_deadline {
+        if let Ok(Some(Ok(Message::Text(t)))) =
+            tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+        {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "event" && v["event"]["type"] == "session.snapshot" {
+                let snap = &v["event"]["snapshot"];
+                let has_reply = snap["transcript"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter().any(|it| {
+                            it["type"] == "assistant"
+                                && it["content"]
+                                    .as_array()
+                                    .map(|c| {
+                                        c.iter().any(|p| {
+                                            p["text"]
+                                                .as_str()
+                                                .unwrap_or("")
+                                                .contains("已收到：停止后不要自动发")
+                                        })
+                                    })
+                                    .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                if snap["session"]["phase"] == "idle" && has_reply {
+                    saw_resumed = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_resumed, "send_now while idle failed to execute queued item");
+
+    gw_server.abort();
+    ai_server.abort();
+}

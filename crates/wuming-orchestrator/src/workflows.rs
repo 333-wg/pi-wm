@@ -1,9 +1,10 @@
 use chrono::Utc;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::Duration;
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wuming_ai::{AiError, ChatMessage, CompletionRequest, OfficialAuth};
@@ -14,12 +15,673 @@ use wuming_context::{
 use wuming_eval::{run_graders, AttestationSigner, EvaluationReport, GraderSpec};
 use wuming_protocol::{
     estimate_usage_cost_usd, model_provider_label, ContextUsageState, GoalRecord, GoalStatus,
-    ProviderKind, RunRecord, SessionEvent, SessionMemory, SignedAttestation, ThinkingLevel,
-    TokenUsage, TranscriptRole, UsageRequestRecord,
+    ProviderKind, RunRecord, RunStatus, SandboxPolicy, SessionEvent, SessionMemory, SessionRecord,
+    SignedAttestation, ThinkingLevel, TokenUsage, TranscriptRole, UsageRequestRecord,
+    WaitingSubagentSummary,
 };
-use wuming_store::NewTranscriptItem;
+use wuming_store::{ChildSessionOptions, NewTranscriptItem, StoreError};
 
 use crate::{Orchestrator, OrchestratorError};
+
+const MAX_CONCURRENT_BG_SUBAGENTS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgSubagentStatus {
+    Queued,
+    Running,
+}
+
+impl BgSubagentStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BgSubagentStatus::Queued => "queued",
+            BgSubagentStatus::Running => "running",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BgSubagentRuntimeEntry {
+    pub child_session_id: String,
+    pub parent_session_id: String,
+    pub name: String,
+    pub status: BgSubagentStatus,
+    pub started_at: i64,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BackgroundSubagentReport {
+    pub child_session_id: String,
+    pub name: String,
+    pub source_tool_call_id: String,
+    pub status: RunStatus,
+    pub summary: String,
+    pub elapsed_ms: u64,
+    pub read_only: bool,
+    pub write_paths: Vec<String>,
+    pub resumed: bool,
+}
+
+/// Normalize a workspace-relative path for write-scope conflict comparisons.
+pub(crate) fn normalize_write_scope(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('\\', "/");
+    if s.is_empty() {
+        return None;
+    }
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    let s = s.trim_start_matches('/').trim_end_matches('/');
+    if s.is_empty() || s == "." {
+        return Some(".".to_string());
+    }
+    if cfg!(windows) {
+        Some(s.to_ascii_lowercase())
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn single_scope_overlaps(a: &str, b: &str) -> bool {
+    if a == "." || b == "." || a == b {
+        return true;
+    }
+    if let Some(rest) = b.strip_prefix(a) {
+        if rest.starts_with('/') {
+            return true;
+        }
+    }
+    if let Some(rest) = a.strip_prefix(b) {
+        if rest.starts_with('/') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true if two declared write-path lists overlap on any file or parent/child directory.
+pub(crate) fn write_scopes_overlap(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    for pa in a {
+        for pb in b {
+            if single_scope_overlaps(pa, pb) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+pub(crate) struct WriteScopeCoordinator {
+    active: Mutex<Vec<(String, String, Vec<String>)>>,
+    notify: Notify,
+}
+
+pub(crate) struct WriteScopeGuard {
+    coordinator: Arc<WriteScopeCoordinator>,
+    child_id: String,
+}
+
+impl Drop for WriteScopeGuard {
+    fn drop(&mut self) {
+        {
+            let mut active = self
+                .coordinator
+                .active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active.retain(|(cid, _, _)| cid != &self.child_id);
+        }
+        self.coordinator.notify.notify_waiters();
+    }
+}
+
+impl WriteScopeCoordinator {
+    pub fn find_conflict(&self, paths: &[String]) -> Option<String> {
+        if paths.is_empty() {
+            return None;
+        }
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active
+            .iter()
+            .find(|(_, _, held)| write_scopes_overlap(paths, held))
+            .map(|(_, name, _)| name.clone())
+    }
+
+    pub async fn acquire(
+        self: &Arc<Self>,
+        child_id: String,
+        name: String,
+        paths: Vec<String>,
+        cancel: &CancellationToken,
+    ) -> Option<WriteScopeGuard> {
+        if paths.is_empty() {
+            return None;
+        }
+        loop {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let notified = self.notify.notified();
+            {
+                let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                let conflict = active
+                    .iter()
+                    .any(|(cid, _, held)| cid != &child_id && write_scopes_overlap(&paths, held));
+                if !conflict {
+                    active.push((child_id.clone(), name, paths));
+                    return Some(WriteScopeGuard {
+                        coordinator: self.clone(),
+                        child_id,
+                    });
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                _ = notified => {}
+            }
+        }
+    }
+}
+
+struct BgSubagentStateGuard {
+    registry: Arc<Mutex<HashMap<String, BgSubagentRuntimeEntry>>>,
+    child_id: String,
+}
+
+impl Drop for BgSubagentStateGuard {
+    fn drop(&mut self) {
+        let mut map = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.child_id);
+    }
+}
+
+struct ReportOnDrop {
+    tx: mpsc::UnboundedSender<BackgroundSubagentReport>,
+    fallback: Option<BackgroundSubagentReport>,
+}
+
+impl ReportOnDrop {
+    fn send(mut self, report: BackgroundSubagentReport) {
+        self.fallback = None;
+        let _ = self.tx.send(report);
+    }
+}
+
+impl Drop for ReportOnDrop {
+    fn drop(&mut self) {
+        if let Some(report) = self.fallback.take() {
+            let _ = self.tx.send(report);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingBgSubagent {
+    pub child_session_id: String,
+    pub name: String,
+    pub write_paths: Vec<String>,
+}
+
+/// Manages asynchronous background subagents spawned during a single parent turn.
+/// Cancels any still-running background children automatically if the parent turn exits early.
+pub(crate) struct TurnSubagentHub {
+    concurrency_sem: Arc<Semaphore>,
+    write_scopes: Arc<WriteScopeCoordinator>,
+    completion_tx: mpsc::UnboundedSender<BackgroundSubagentReport>,
+    completion_rx: mpsc::UnboundedReceiver<BackgroundSubagentReport>,
+    pending: HashMap<String, PendingBgSubagent>,
+    turn_bg_cancel: CancellationToken,
+    report_seq: u64,
+}
+
+impl TurnSubagentHub {
+    pub fn new(parent_cancel: &CancellationToken) -> Self {
+        let (completion_tx, completion_rx) = mpsc::unbounded_channel();
+        Self {
+            concurrency_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BG_SUBAGENTS)),
+            write_scopes: Arc::new(WriteScopeCoordinator::default()),
+            completion_tx,
+            completion_rx,
+            pending: HashMap::new(),
+            turn_bg_cancel: parent_cancel.child_token(),
+            report_seq: 0,
+        }
+    }
+
+    pub fn next_report_seq(&mut self) -> u64 {
+        self.report_seq += 1;
+        self.report_seq
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn is_child_pending(&self, child_session_id: &str) -> bool {
+        self.pending.contains_key(child_session_id)
+    }
+
+    pub fn mark_completed(&mut self, child_session_id: &str) {
+        self.pending.remove(child_session_id);
+    }
+
+    pub fn pending_summaries(&self, orch: &Orchestrator) -> Vec<WaitingSubagentSummary> {
+        let mut list: Vec<WaitingSubagentSummary> = self
+            .pending
+            .values()
+            .map(|p| {
+                let status = if !orch
+                    .store
+                    .list_pending_approvals(&p.child_session_id)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    "awaiting_approval"
+                } else {
+                    orch.bg_subagent_status(&p.child_session_id)
+                        .unwrap_or("running")
+                };
+                WaitingSubagentSummary {
+                    id: p.child_session_id.clone(),
+                    name: p.name.clone(),
+                    status: status.to_string(),
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
+    }
+
+    pub fn try_drain_completed(&mut self) -> Vec<BackgroundSubagentReport> {
+        let mut out = Vec::new();
+        while let Ok(report) = self.completion_rx.try_recv() {
+            self.pending.remove(&report.child_session_id);
+            out.push(report);
+        }
+        out
+    }
+
+    pub async fn wait_for_next_batch(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<BackgroundSubagentReport>> {
+        let first = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            maybe = self.completion_rx.recv() => maybe?,
+        };
+        self.pending.remove(&first.child_session_id);
+        let mut batch = vec![first];
+        while let Ok(more) = self.completion_rx.try_recv() {
+            self.pending.remove(&more.child_session_id);
+            batch.push(more);
+        }
+        Some(batch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch(
+        &mut self,
+        orch: &Orchestrator,
+        parent_session_id: &str,
+        tool_call_id: &str,
+        args: &Value,
+    ) -> (String, bool) {
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("子助手");
+        let task = args
+            .get("task")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if task.is_empty() {
+            return ("请提供明确的子任务指令（task 不能为空）。".into(), true);
+        }
+        let resume_session_id = args
+            .get("resume_session_id")
+            .or_else(|| args.get("resumeSessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref rid) = resume_session_id {
+            if self.is_child_pending(rid) {
+                return (
+                    format!(
+                        "子助手 {rid} 仍在后台执行中，完成后结果会自动送达，请勿重复续跑或轮询。"
+                    ),
+                    true,
+                );
+            }
+        }
+        let model_hint = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let thinking_level = args
+            .get("thinking_level")
+            .or_else(|| args.get("thinkingLevel"))
+            .and_then(Value::as_str)
+            .and_then(ThinkingLevel::parse);
+        let read_only = args
+            .get("read_only")
+            .or_else(|| args.get("readOnly"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let budget_usd = args
+            .get("cost_budget_usd")
+            .or_else(|| args.get("costBudgetUsd"))
+            .and_then(Value::as_f64);
+        let raw_write_paths: Vec<String> = if read_only {
+            vec![]
+        } else {
+            args.get("write_paths")
+                .or_else(|| args.get("writePaths"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let normalized_write_paths: Vec<String> = raw_write_paths
+            .iter()
+            .filter_map(|p| normalize_write_scope(p))
+            .collect();
+
+        let opts = SubagentLaunchOptions {
+            budget_usd,
+            model_hint,
+            thinking_level,
+            read_only,
+            resume_session_id: resume_session_id.clone(),
+            source_tool_call_id: Some(tool_call_id.to_string()),
+            publish_to_parent_transcript: false,
+            parent_cancel: Some(self.turn_bg_cancel.clone()),
+        };
+        let resumed = resume_session_id.is_some();
+
+        let (child, model_fallback_note) =
+            match orch.prepare_subagent_session(parent_session_id, name, &opts) {
+                Ok(v) => v,
+                Err(e) => return (format!("[子助手 {name} 启动失败] {e}"), true),
+            };
+
+        let conflict_holder = if !normalized_write_paths.is_empty() {
+            self.write_scopes
+                .find_conflict(&normalized_write_paths)
+                .or_else(|| {
+                    self.pending
+                        .values()
+                        .find(|p| write_scopes_overlap(&normalized_write_paths, &p.write_paths))
+                        .map(|p| p.name.clone())
+                })
+        } else {
+            None
+        };
+        let concurrency_busy = self.concurrency_sem.available_permits() == 0;
+        let initial_queued = conflict_holder.is_some() || concurrency_busy;
+
+        let child_cancel = self.turn_bg_cancel.child_token();
+        let child_id = child.id.clone();
+        let now_ms = Utc::now().timestamp_millis();
+
+        {
+            let mut reg = orch.bg_subagents.lock().unwrap_or_else(|e| e.into_inner());
+            reg.insert(
+                child_id.clone(),
+                BgSubagentRuntimeEntry {
+                    child_session_id: child_id.clone(),
+                    parent_session_id: parent_session_id.to_string(),
+                    name: name.to_string(),
+                    status: BgSubagentStatus::Queued,
+                    started_at: now_ms,
+                    cancel: child_cancel.clone(),
+                },
+            );
+        }
+        self.pending.insert(
+            child_id.clone(),
+            PendingBgSubagent {
+                child_session_id: child_id.clone(),
+                name: name.to_string(),
+                write_paths: normalized_write_paths.clone(),
+            },
+        );
+        let _ = orch.event_tx.send(SessionEvent::SubagentStatusChanged {
+            parent_session_id: parent_session_id.to_string(),
+            child_session_id: child_id.clone(),
+            name: name.to_string(),
+            status: if initial_queued {
+                "queued".into()
+            } else {
+                "running".into()
+            },
+        });
+
+        let orch_bg = orch.clone();
+        let parent_sid = parent_session_id.to_string();
+        let child_sid = child_id.clone();
+        let sub_name = name.to_string();
+        let sub_task = task.to_string();
+        let src_tc = tool_call_id.to_string();
+        let sem = self.concurrency_sem.clone();
+        let scopes = self.write_scopes.clone();
+        let tx = self.completion_tx.clone();
+        let norm_scopes = normalized_write_paths.clone();
+        let display_write_paths = raw_write_paths.clone();
+
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let _state_guard = BgSubagentStateGuard {
+                registry: orch_bg.bg_subagents.clone(),
+                child_id: child_sid.clone(),
+            };
+            let report_guard = ReportOnDrop {
+                tx,
+                fallback: Some(BackgroundSubagentReport {
+                    child_session_id: child_sid.clone(),
+                    name: sub_name.clone(),
+                    source_tool_call_id: src_tc.clone(),
+                    status: RunStatus::Failed,
+                    summary: "后台子助手意外中止。".into(),
+                    elapsed_ms: 0,
+                    read_only,
+                    write_paths: display_write_paths.clone(),
+                    resumed,
+                }),
+            };
+
+            let _scope_guard = if !norm_scopes.is_empty() {
+                match scopes
+                    .acquire(
+                        child_sid.clone(),
+                        sub_name.clone(),
+                        norm_scopes,
+                        &child_cancel,
+                    )
+                    .await
+                {
+                    Some(g) => Some(g),
+                    None => {
+                        let _ = orch_bg.event_tx.send(SessionEvent::SubagentStatusChanged {
+                            parent_session_id: parent_sid,
+                            child_session_id: child_sid.clone(),
+                            name: sub_name.clone(),
+                            status: "cancelled".into(),
+                        });
+                        report_guard.send(BackgroundSubagentReport {
+                            child_session_id: child_sid,
+                            name: sub_name,
+                            source_tool_call_id: src_tc,
+                            status: RunStatus::Cancelled,
+                            summary: "子助手在排队等待文件写范围期间已取消。".into(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            read_only,
+                            write_paths: display_write_paths,
+                            resumed,
+                        });
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let _permit = tokio::select! {
+                biased;
+                _ = child_cancel.cancelled() => {
+                    let _ = orch_bg.event_tx.send(SessionEvent::SubagentStatusChanged {
+                        parent_session_id: parent_sid,
+                        child_session_id: child_sid.clone(),
+                        name: sub_name.clone(),
+                        status: "cancelled".into(),
+                    });
+                    report_guard.send(BackgroundSubagentReport {
+                        child_session_id: child_sid,
+                        name: sub_name,
+                        source_tool_call_id: src_tc,
+                        status: RunStatus::Cancelled,
+                        summary: "子助手在排队等待执行槽位期间已取消。".into(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        read_only,
+                        write_paths: display_write_paths,
+                        resumed,
+                    });
+                    return;
+                }
+                p = sem.acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
+            };
+
+            {
+                let mut reg = orch_bg.bg_subagents.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = reg.get_mut(&child_sid) {
+                    entry.status = BgSubagentStatus::Running;
+                }
+            }
+            let _ = orch_bg.event_tx.send(SessionEvent::SubagentStatusChanged {
+                parent_session_id: parent_sid.clone(),
+                child_session_id: child_sid.clone(),
+                name: sub_name.clone(),
+                status: "running".into(),
+            });
+
+            let (status, summary) = match orch_bg
+                .run_prepared_subagent(
+                    &parent_sid,
+                    &child_sid,
+                    &sub_name,
+                    &sub_task,
+                    model_fallback_note,
+                    false,
+                    Some(child_cancel.clone()),
+                )
+                .await
+            {
+                Ok((_, run, summary)) => (run.status, summary),
+                Err(OrchestratorError::Ai(AiError::Cancelled)) => {
+                    (RunStatus::Cancelled, "子助手执行已取消。".to_string())
+                }
+                Err(e) => (RunStatus::Failed, format!("子助手执行失败：{e}")),
+            };
+
+            let status_str = match status {
+                RunStatus::Completed => "completed",
+                RunStatus::Cancelled | RunStatus::Interrupted => "cancelled",
+                _ => "failed",
+            };
+            let _ = orch_bg.event_tx.send(SessionEvent::SubagentStatusChanged {
+                parent_session_id: parent_sid,
+                child_session_id: child_sid.clone(),
+                name: sub_name.clone(),
+                status: status_str.into(),
+            });
+
+            report_guard.send(BackgroundSubagentReport {
+                child_session_id: child_sid,
+                name: sub_name,
+                source_tool_call_id: src_tc,
+                status,
+                summary,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                read_only,
+                write_paths: display_write_paths,
+                resumed,
+            });
+        });
+
+        let state_desc = if let Some(holder) = conflict_holder {
+            format!("排队中（写范围与「{holder}」重叠，将在其完成后自动启动）")
+        } else if concurrency_busy {
+            format!("排队中（当前后台并发已达上限 {MAX_CONCURRENT_BG_SUBAGENTS} 个，空出槽位后自动启动）")
+        } else {
+            "后台运行中".to_string()
+        };
+        let mode_desc = if read_only {
+            "只读".to_string()
+        } else if !raw_write_paths.is_empty() {
+            format!("可写（范围：{}）", raw_write_paths.join(", "))
+        } else {
+            "可写".to_string()
+        };
+        let receipt = format!(
+            "[后台子助手已启动] {name} ({child_id}) | 状态：{state_desc} | 模式：{mode_desc}\n\
+             结果将在完成后自动投递到本对话。请继续处理其他不依赖它的独立工作；若当前暂无其他工作可做，请直接停止继续调用工具，系统将零消耗静默等待并在首个子助手完成时自动唤醒你（严禁循环查询进度或空等）。"
+        );
+        (receipt, false)
+    }
+}
+
+impl Drop for TurnSubagentHub {
+    fn drop(&mut self) {
+        self.turn_bg_cancel.cancel();
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SubagentLaunchOptions {
+    pub budget_usd: Option<f64>,
+    pub model_hint: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub read_only: bool,
+    pub resume_session_id: Option<String>,
+    pub source_tool_call_id: Option<String>,
+    pub publish_to_parent_transcript: bool,
+    pub parent_cancel: Option<CancellationToken>,
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CompactionOutcome {
@@ -669,7 +1331,56 @@ impl Orchestrator {
         })
     }
 
-    /// Spawn a depth-bounded child session (max depth 3), run it, and publish its result to parent.
+    fn resolve_subagent_model_profile_id(&self, hint: &str) -> Option<String> {
+        let trimmed = hint.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let models = self.store.list_models().ok()?;
+
+        // 1. Exact match on profile id, display/service name, or model_id
+        if let Some(m) = models.iter().find(|m| {
+            m.id.eq_ignore_ascii_case(trimmed)
+                || m.name.eq_ignore_ascii_case(trimmed)
+                || m.model_id.eq_ignore_ascii_case(trimmed)
+        }) {
+            return Some(m.id.clone());
+        }
+        // 2. Leaf suffix match (e.g. "gpt-5-mini" matching "provider/gpt-5-mini")
+        let leaf_matches: Vec<&wuming_protocol::ModelProfile> = models
+            .iter()
+            .filter(|m| {
+                m.name
+                    .rsplit('/')
+                    .next()
+                    .map(|leaf| leaf.eq_ignore_ascii_case(trimmed))
+                    .unwrap_or(false)
+                    || m.model_id
+                        .rsplit('/')
+                        .next()
+                        .map(|leaf| leaf.eq_ignore_ascii_case(trimmed))
+                        .unwrap_or(false)
+            })
+            .collect();
+        if leaf_matches.len() == 1 {
+            return Some(leaf_matches[0].id.clone());
+        }
+        // 3. Unique substring match on name or model_id
+        let sub_matches: Vec<&wuming_protocol::ModelProfile> = models
+            .iter()
+            .filter(|m| {
+                m.name.to_ascii_lowercase().contains(&lower)
+                    || m.model_id.to_ascii_lowercase().contains(&lower)
+            })
+            .collect();
+        if sub_matches.len() == 1 {
+            return Some(sub_matches[0].id.clone());
+        }
+        None
+    }
+
+    /// Spawn a depth-bounded child session (max depth 3), run it, and optionally publish its result to parent.
     pub fn spawn_subagent<'a>(
         &'a self,
         parent_session_id: &'a str,
@@ -679,40 +1390,280 @@ impl Orchestrator {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(String, RunRecord, String), OrchestratorError>> + Send + 'a>,
     > {
+        self.run_subagent_with_options(
+            parent_session_id,
+            name,
+            task,
+            SubagentLaunchOptions {
+                budget_usd,
+                publish_to_parent_transcript: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Validate inputs and synchronously create or load/update a child session before running it.
+    pub(crate) fn prepare_subagent_session(
+        &self,
+        parent_session_id: &str,
+        name: &str,
+        opts: &SubagentLaunchOptions,
+    ) -> Result<(SessionRecord, Option<String>), OrchestratorError> {
+        if let Some(ref cancel) = opts.parent_cancel {
+            if cancel.is_cancelled() {
+                return Err(OrchestratorError::Ai(AiError::Cancelled));
+            }
+        }
+
+        let mut model_fallback_note: Option<String> = None;
+        let resolved_model_id = match opts
+            .model_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(hint) => match self.resolve_subagent_model_profile_id(hint) {
+                Some(id) => Some(id),
+                None => {
+                    model_fallback_note = Some(format!(
+                        "（注：未找到匹配模型 `{hint}`，已自动沿用主对话模型）"
+                    ));
+                    None
+                }
+            },
+            None => None,
+        };
+        let requested_sandbox = if opts.read_only {
+            Some(SandboxPolicy::ReadOnly)
+        } else {
+            None
+        };
+
+        let child = if let Some(resume_id) = opts
+            .resume_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let existing = self.store.get_session(resume_id)?;
+            if existing.parent_session_id.as_deref() != Some(parent_session_id) {
+                return Err(OrchestratorError::Store(StoreError::InvalidState(format!(
+                    "子会话 {resume_id} 不属于当前对话，无法续跑"
+                ))));
+            }
+            if self.is_session_active(&existing.id)
+                || self.bg_subagent_status(&existing.id).is_some()
+            {
+                return Err(OrchestratorError::Store(StoreError::InvalidState(format!(
+                    "子会话 {resume_id} 正在执行或排队中，请勿并发重复续跑"
+                ))));
+            }
+            if resolved_model_id.is_some()
+                || opts.thinking_level.is_some()
+                || requested_sandbox.is_some()
+            {
+                self.store.update_session_runtime_overrides(
+                    &existing.id,
+                    resolved_model_id.as_deref(),
+                    opts.thinking_level,
+                    requested_sandbox,
+                )?
+            } else {
+                existing
+            }
+        } else {
+            self.store.create_child_session_with_options(
+                parent_session_id,
+                name,
+                ChildSessionOptions {
+                    budget_usd: opts.budget_usd,
+                    model_profile_id: resolved_model_id,
+                    thinking_level: opts.thinking_level,
+                    sandbox_policy: requested_sandbox,
+                    source_tool_call_id: opts.source_tool_call_id.clone(),
+                },
+            )?
+        };
+
+        Ok((child, model_fallback_note))
+    }
+
+    /// Execute a prepared child session, propagate cancellation, aggregate usage, and extract its summary.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_prepared_subagent<'a>(
+        &'a self,
+        parent_session_id: &'a str,
+        child_session_id: &'a str,
+        name: &'a str,
+        task: &'a str,
+        model_fallback_note: Option<String>,
+        publish_to_parent_transcript: bool,
+        parent_cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(String, RunRecord, String), OrchestratorError>>
+                + Send
+                + 'a,
+        >,
+    > {
         Box::pin(async move {
-            let child = self
-                .store
-                .create_child_session(parent_session_id, name, budget_usd)?;
-            let run = self.run_turn(&child.id, task).await?;
-            let child_items = self.store.list_transcript(&child.id)?;
-            let summary = child_items
+            let _cancel_guard = parent_cancel.as_ref().map(|parent_tok| {
+                let tok = parent_tok.clone();
+                let orch = self.clone();
+                let cid = child_session_id.to_string();
+                AbortOnDrop(tokio::spawn(async move {
+                    tok.cancelled().await;
+                    orch.cancel_session_cascade(&cid);
+                }))
+            });
+
+            if let Some(ref cancel) = parent_cancel {
+                if cancel.is_cancelled() {
+                    self.cancel_session_cascade(child_session_id);
+                    return Err(OrchestratorError::Ai(AiError::Cancelled));
+                }
+            }
+
+            let run = self.run_turn(child_session_id, task).await?;
+            let child_items = self.store.list_transcript(child_session_id)?;
+            let mut summary = child_items
                 .iter()
                 .rev()
-                .find(|i| i.role == TranscriptRole::Assistant && !i.content.trim().is_empty())
+                .find(|i| {
+                    i.run_id.as_deref() == Some(run.id.as_str())
+                        && i.role == TranscriptRole::Assistant
+                        && !i.content.trim().is_empty()
+                })
+                .or_else(|| {
+                    child_items
+                        .iter()
+                        .rev()
+                        .find(|i| i.role == TranscriptRole::Assistant && !i.content.trim().is_empty())
+                })
                 .map(|i| i.content.clone())
-                .unwrap_or_else(|| format!("子助手完成（状态: {}）", run.status.as_str()));
+                .unwrap_or_else(|| match run.status {
+                    RunStatus::Completed => "子助手已完成，但未输出正文总结。".to_string(),
+                    RunStatus::Cancelled => "子助手任务已取消。".to_string(),
+                    _ => {
+                        let detail = run
+                            .error_message
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(run.status.as_str());
+                        format!("子助手执行失败：{detail}")
+                    }
+                });
+            if let Some(note) = model_fallback_note {
+                summary = format!("{note}\n{summary}");
+            }
 
-            // Publish idempotent summary back to parent transcript
-            let _ = self.store.append_transcript_item(NewTranscriptItem {
-                session_id: parent_session_id.to_string(),
-                run_id: None,
-                role: TranscriptRole::Tool,
-                content: format!("[子助手 {} ({}) 结果]\n{}", name, child.id, summary),
-                prompt_context: None,
-                reasoning: None,
-                reasoning_signature: None,
-                tool_calls: vec![],
-                tool_call_id: Some(format!("subagent:{}", child.id)),
-                tool_name: Some("subagent".into()),
-                is_error: run.status != wuming_protocol::RunStatus::Completed,
-                artifact_id: None,
-            });
+            if publish_to_parent_transcript {
+                let _ = self.store.append_transcript_item(NewTranscriptItem {
+                    session_id: parent_session_id.to_string(),
+                    run_id: None,
+                    role: TranscriptRole::Tool,
+                    content: format!("[子助手 {} ({}) 结果]\n{}", name, child_session_id, summary),
+                    prompt_context: None,
+                    reasoning: None,
+                    reasoning_signature: None,
+                    tool_calls: vec![],
+                    tool_call_id: Some(format!("subagent:{}", child_session_id)),
+                    tool_name: Some("subagent".into()),
+                    is_error: run.status != RunStatus::Completed,
+                    artifact_id: None,
+                });
+            }
             let _ = self.store.add_session_usage(parent_session_id, &run.usage);
-            Ok((child.id, run, summary))
+            Ok((child_session_id.to_string(), run, summary))
         })
     }
 
-    /// Descendant-first cascade cancellation.
+    /// Run a new or resumed child session with full controls (model/thinking override, read-only tightening,
+    /// parent cancellation propagation, and duplicate-transcript avoidance for tool-invoked subagents).
+    pub fn run_subagent_with_options<'a>(
+        &'a self,
+        parent_session_id: &'a str,
+        name: &'a str,
+        task: &'a str,
+        opts: SubagentLaunchOptions,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(String, RunRecord, String), OrchestratorError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let (child, model_fallback_note) =
+                self.prepare_subagent_session(parent_session_id, name, &opts)?;
+            self.run_prepared_subagent(
+                parent_session_id,
+                &child.id,
+                name,
+                task,
+                model_fallback_note,
+                opts.publish_to_parent_transcript,
+                opts.parent_cancel,
+            )
+            .await
+        })
+    }
+
+    /// Return all ancestor session IDs (immediate parent first, up to root) for a child session.
+    pub fn ancestor_session_ids(&self, session_id: &str) -> Vec<String> {
+        let mut ancestors = Vec::new();
+        let mut current = session_id.to_string();
+        for _ in 0..8 {
+            let Ok(rec) = self.store.get_session(&current) else {
+                break;
+            };
+            let Some(parent_id) = rec.parent_session_id else {
+                break;
+            };
+            if ancestors.contains(&parent_id) {
+                break;
+            }
+            ancestors.push(parent_id.clone());
+            current = parent_id;
+        }
+        ancestors
+    }
+
+    /// Returns true if `candidate_session_id` is a descendant of `ancestor_session_id`.
+    pub fn is_descendant_of(&self, candidate_session_id: &str, ancestor_session_id: &str) -> bool {
+        self.ancestor_session_ids(candidate_session_id)
+            .iter()
+            .any(|id| id == ancestor_session_id)
+    }
+
+    /// List all active/pending approvals belonging to descendant subagent sessions (tagged with child name).
+    pub fn list_descendant_pending_approvals(
+        &self,
+        parent_session_id: &str,
+    ) -> Vec<(String, wuming_protocol::ApprovalRequest)> {
+        let mut out = Vec::new();
+        let mut stack = vec![parent_session_id.to_string()];
+        let mut visited: HashSet<String> = HashSet::from([parent_session_id.to_string()]);
+        while let Some(sid) = stack.pop() {
+            let Ok(children) = self.store.list_child_sessions(&sid) else {
+                continue;
+            };
+            for child in children {
+                if !visited.insert(child.id.clone()) {
+                    continue;
+                }
+                if let Ok(approvals) = self.store.list_pending_approvals(&child.id) {
+                    for appr in approvals {
+                        out.push((child.title.clone(), appr));
+                    }
+                }
+                stack.push(child.id);
+            }
+        }
+        out
+    }
+
+    /// Descendant-first cascade cancellation (covers both queued and running background subagents).
     pub fn cancel_session_cascade(&self, session_id: &str) -> usize {
         let mut count = 0usize;
         if let Ok(children) = self.store.list_child_sessions(session_id) {
@@ -720,7 +1671,9 @@ impl Orchestrator {
                 count += self.cancel_session_cascade(&child.id);
             }
         }
-        if self.cancel_session_run(session_id) {
+        let cancelled_bg = self.cancel_bg_subagent(session_id);
+        let cancelled_run = self.cancel_session_run(session_id);
+        if cancelled_bg || cancelled_run {
             count += 1;
         }
         count
