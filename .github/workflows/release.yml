@@ -144,7 +144,7 @@ jobs:
           if [[ -f "$NOTES_FILE" ]]; then
             cp "$NOTES_FILE" release-notes.md
           else
-            sed 's/^            //' > release-notes.md <<'EOF'
+            sed 's/^  //' > release-notes.md <<'EOF'
             ## Pi-Wm 纯 Rust 原生版（Windows & macOS）
 
             零 Node.js、零 Electron、零 Python，单文件开箱即用的本地优先 AI 工作台。
@@ -167,7 +167,7 @@ jobs:
             - 数据独立保存在用户目录 `~/.wuming-rust`，与旧版完全隔离，不会清空原有聊天记录。
             - 已支持应用内自动更新（设置 → 关于与更新）：直接检测 GitHub Releases 新版本、自动核对 SHA-256 校验值并一键重启安装。
             - Pi-Dive 屏幕画板指引浮层当前完整支持 Windows，macOS 原生画板浮层将在后续版本补齐。
-            EOF
+          EOF
           fi
 
           DRAFT_FLAG=""
