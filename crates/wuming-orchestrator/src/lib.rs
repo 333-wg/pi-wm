@@ -28,15 +28,18 @@ use wuming_mcp::McpManager;
 use wuming_protocol::{
     estimate_usage_cost_usd, model_provider_label, parse_official_model_profile_id,
     request_context_usage, ApprovalStatus, CompactionState, ExecutionEnvironment, MemoryLifecycle,
-    ModelProfile, ProviderKind, RunRecord, RunStatus, SessionEvent, TokenUsage, TranscriptItem,
-    TranscriptRole, UsageRequestRecord,
+    ModelProfile, ProviderKind, RunRecord, RunStatus, SessionEvent, ThinkingLevel, TokenUsage,
+    TranscriptItem, TranscriptRole, UsageRequestRecord,
 };
 use wuming_sandbox::{
     builtin_tool_definitions, check_sandbox_allowed, execute_tool, requires_approval,
     summarize_tool_call, terminal::TerminalManager, SandboxError, WorkspaceGuard,
 };
 use wuming_skills::{route_skills, skill_discovery_prompt, SkillManager};
-use wuming_store::{NewTranscriptItem, Store, StoreError};
+use wuming_store::{
+    extract_clean_prompt_excerpt, sanitize_ai_session_title, suggest_fallback_session_title,
+    NewTranscriptItem, Store, StoreError,
+};
 
 const DEFAULT_MAX_TOOL_ROUNDS: usize = 200;
 const HARD_MAX_TOOL_ROUNDS: usize = 1_000;
@@ -160,6 +163,16 @@ enum WrapupKind {
     StuckToolLoop {
         repeat_count: usize,
     },
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateActivitySnapshot {
+    pub busy: bool,
+    pub terminals: usize,
+    pub running: usize,
+    pub queued: usize,
+    pub goals: usize,
 }
 
 #[derive(Debug, Error)]
@@ -480,6 +493,40 @@ impl Orchestrator {
         self.active_cancels.lock().unwrap().contains_key(session_id)
     }
 
+    /// Snapshot live activity across all sessions and workspaces so desktop auto-update
+    /// refuses to close and install while tasks, queued items, goals, or terminals are active.
+    pub fn update_activity_snapshot(&self) -> UpdateActivitySnapshot {
+        let terminals = self
+            .terminals
+            .list(None)
+            .into_iter()
+            .filter(|t| t.alive)
+            .count();
+        let running = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let queued = self.store.count_queued_followups().unwrap_or(0);
+        let goals = self
+            .store
+            .list_goals(None)
+            .map(|list| {
+                list.into_iter()
+                    .filter(|g| g.status == wuming_protocol::GoalStatus::Running)
+                    .count()
+            })
+            .unwrap_or(0);
+        let busy = terminals > 0 || running > 0 || queued > 0 || goals > 0;
+        UpdateActivitySnapshot {
+            busy,
+            terminals,
+            running,
+            queued,
+            goals,
+        }
+    }
+
     pub fn cancel_session_run(&self, session_id: &str) -> bool {
         let map = self.active_cancels.lock().unwrap();
         if let Some(token) = map.get(session_id) {
@@ -609,9 +656,39 @@ impl Orchestrator {
         let workspace = self.store.get_workspace(&session.workspace_id)?;
         let ws_path = Path::new(&workspace.root_path);
 
+        // Stage 1 automatic session title (instant, deterministic, 0ms latency):
+        // Immediately replace default placeholder titles ("新对话"/"新会话") using the first
+        // user prompt or attachment metadata before waiting for any LLM response.
+        let team_ctx = self.get_team_member_for_session(&session.id);
+        let mut stage1_attachment_names = Vec::new();
+        for aid in image_artifact_ids {
+            if let Ok(meta) = self.store.get_artifact_meta(aid) {
+                stage1_attachment_names.push(meta.filename);
+            }
+        }
+        let stage1_title: Option<String> = if session.parent_session_id.is_none()
+            && team_ctx.is_none()
+        {
+            suggest_fallback_session_title(prompt, &stage1_attachment_names, image_artifact_ids.len())
+                .and_then(|suggested| {
+                    self.store
+                        .apply_auto_session_title(&session.id, &suggested, "fallback", None, false)
+                        .ok()
+                        .flatten()
+                        .map(|updated| {
+                            let _ = self.event_tx.send(SessionEvent::SessionTitleUpdated {
+                                session_id: session.id.clone(),
+                                title: updated.title.clone(),
+                            });
+                            updated.title
+                        })
+                })
+        } else {
+            None
+        };
+
         // Explicit `/team <goal>` or composer-selected `team` skill in an ordinary chat session
         // is a deterministic host launch (never routed through the chat LLM).
-        let team_ctx = self.get_team_member_for_session(&session.id);
         if team_ctx.is_none() && teams::is_explicit_team_launch(prompt, extra_skill_ids) {
             return self
                 .execute_deterministic_team_launch(&session.id, ws_path, prompt, image_artifact_ids)
@@ -695,11 +772,7 @@ impl Orchestrator {
             Some(turn_skill_notes.join("\n\n"))
         };
 
-        let user_text = if trimmed.is_empty() {
-            "请查看附带的图片".to_string()
-        } else {
-            trimmed.to_string()
-        };
+        let user_text = trimmed.to_string();
         let stored_artifact_ids = if image_artifact_ids.is_empty() {
             None
         } else {
@@ -893,21 +966,42 @@ impl Orchestrator {
 
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<StreamDelta>();
             let event_tx_clone = self.event_tx.clone();
+            let team_runtime_clone = self.team_runtime.clone();
             let sid_clone = session.id.clone();
             let rid_clone = run.id.clone();
             let forwarder = tokio::spawn(async move {
                 while let Some(delta) = delta_rx.recv().await {
                     let evt = match delta {
-                        StreamDelta::Text(d) => SessionEvent::TextDelta {
-                            session_id: sid_clone.clone(),
-                            run_id: rid_clone.clone(),
-                            delta: d,
-                        },
-                        StreamDelta::Reasoning(d) => SessionEvent::ReasoningDelta {
-                            session_id: sid_clone.clone(),
-                            run_id: rid_clone.clone(),
-                            delta: d,
-                        },
+                        StreamDelta::Text(d) => {
+                            team_runtime_clone.set_activity(
+                                &sid_clone,
+                                "responding",
+                                "正在整理输出内容",
+                                None,
+                                None,
+                                Some(1200),
+                            );
+                            SessionEvent::TextDelta {
+                                session_id: sid_clone.clone(),
+                                run_id: rid_clone.clone(),
+                                delta: d,
+                            }
+                        }
+                        StreamDelta::Reasoning(d) => {
+                            team_runtime_clone.set_activity(
+                                &sid_clone,
+                                "thinking",
+                                "正在思考方案",
+                                None,
+                                None,
+                                Some(1200),
+                            );
+                            SessionEvent::ReasoningDelta {
+                                session_id: sid_clone.clone(),
+                                run_id: rid_clone.clone(),
+                                delta: d,
+                            }
+                        }
                     };
                     let _ = event_tx_clone.send(evt);
                 }
@@ -1168,6 +1262,8 @@ impl Orchestrator {
                         break;
                     }
 
+                    self.team_runtime
+                        .set_tool_activity(&session.id, &tc.name, &tc.arguments);
                     let _ = self.event_tx.send(SessionEvent::ToolCallStarted {
                         session_id: session.id.clone(),
                         run_id: run.id.clone(),
@@ -1822,12 +1918,51 @@ impl Orchestrator {
             }),
         );
 
+        self.team_runtime.clear_activity(&session.id);
         let _ = self.event_tx.send(SessionEvent::RunFinished {
             session_id: session.id.clone(),
             run_id: run.id.clone(),
             status: final_status,
             error_message: final_error.clone(),
         });
+
+        // Stage 2 automatic session title (non-blocking background AI refinement):
+        // After the first turn completes, ask the active model with thinking disabled to distill
+        // a concise topic title (ChatGPT/Claude style). Strictly non-blocking & non-fatal; any
+        // manual user rename locks `title_source = 'user'` and prevents overwriting.
+        if final_status == RunStatus::Completed
+            && model.provider != ProviderKind::Demo
+            && session.parent_session_id.is_none()
+            && team_ctx.is_none()
+        {
+            if let Some(expected_fallback) = stage1_title {
+                let assistant_preview = self
+                    .store
+                    .list_transcript(&session.id)
+                    .ok()
+                    .and_then(|items| {
+                        items
+                            .into_iter()
+                            .rev()
+                            .find(|item| {
+                                item.run_id.as_deref() == Some(run.id.as_str())
+                                    && item.role == TranscriptRole::Assistant
+                                    && !item.content.trim().is_empty()
+                            })
+                            .map(|item| item.content)
+                    });
+                self.spawn_ai_session_title(
+                    session.id.clone(),
+                    expected_fallback,
+                    prompt.to_string(),
+                    stage1_attachment_names,
+                    assistant_preview,
+                    model.clone(),
+                    api_key.clone(),
+                    official_auth.clone(),
+                );
+            }
+        }
 
         let updated_run = self
             .store
@@ -1836,6 +1971,190 @@ impl Orchestrator {
             .next()
             .unwrap_or(run);
         Ok(updated_run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_ai_session_title(
+        &self,
+        session_id: String,
+        expected_fallback_title: String,
+        user_prompt: String,
+        attachment_names: Vec<String>,
+        assistant_preview: Option<String>,
+        model: ModelProfile,
+        api_key: Option<String>,
+        official_auth: Option<OfficialAuth>,
+    ) {
+        let orch = self.clone();
+        tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            let cancel_on_timeout = cancel.clone();
+            let fut = orch.generate_ai_session_title_inner(
+                &session_id,
+                &expected_fallback_title,
+                &user_prompt,
+                &attachment_names,
+                assistant_preview.as_deref(),
+                &model,
+                api_key,
+                official_auth,
+                cancel,
+            );
+            if tokio::time::timeout(std::time::Duration::from_secs(15), fut)
+                .await
+                .is_err()
+            {
+                cancel_on_timeout.cancel();
+                tracing::debug!(
+                    session_id = %session_id,
+                    "background AI session title generation timed out; keeping fallback title"
+                );
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_ai_session_title_inner(
+        &self,
+        session_id: &str,
+        expected_fallback_title: &str,
+        user_prompt: &str,
+        attachment_names: &[String],
+        assistant_preview: Option<&str>,
+        model: &ModelProfile,
+        api_key: Option<String>,
+        official_auth: Option<OfficialAuth>,
+        cancel: CancellationToken,
+    ) {
+        // Fast bail-out if the user already renamed the session before we even send the request.
+        match self.store.get_session_title_source(session_id) {
+            Ok(src) if src == "fallback" || src == "default" => {}
+            _ => return,
+        }
+
+        let user_excerpt = extract_clean_prompt_excerpt(user_prompt, 420);
+        let assistant_excerpt: String = assistant_preview
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(320)
+            .collect();
+        let attachments_line = if attachment_names.is_empty() {
+            String::new()
+        } else {
+            format!("\n附件：{}", attachment_names.join("、"))
+        };
+        if user_excerpt.is_empty() && assistant_excerpt.is_empty() && attachments_line.is_empty() {
+            return;
+        }
+
+        let mut summary_input = String::new();
+        if !user_excerpt.is_empty() {
+            summary_input.push_str("用户首条消息：\n");
+            summary_input.push_str(&user_excerpt);
+        }
+        if !attachments_line.is_empty() {
+            summary_input.push_str(&attachments_line);
+        }
+        if !assistant_excerpt.is_empty() {
+            if !summary_input.is_empty() {
+                summary_input.push_str("\n\n");
+            }
+            summary_input.push_str("助手回复摘录：\n");
+            summary_input.push_str(&assistant_excerpt);
+        }
+
+        let mut title_model = model.clone();
+        let model_lower = title_model.model_id.to_ascii_lowercase();
+        let is_always_reasoning = model_lower.contains("reasoner")
+            || model_lower.starts_with("o1")
+            || model_lower.starts_with("o3")
+            || model_lower.starts_with("o4");
+        let max_out = if is_always_reasoning { 256 } else { 96 };
+        title_model.max_output_tokens = title_model.max_output_tokens.min(max_out).max(32);
+
+        let mut req = CompletionRequest {
+            model: title_model,
+            api_key,
+            official_auth: official_auth.clone(),
+            system_prompt: "你是对话标题生成器。根据用户的首条消息与助手回复摘录，生成一个极简、直观、能概括核心主题的对话标题。\n要求：\n1. 与用户消息使用相同语言（中文提问出中文标题，英文提问出英文标题）。\n2. 中文控制在 4~14 个字，英文控制在 3~6 个词。\n3. 直接提炼核心意图或任务，不要照抄口头禅或废话。\n4. 只输出标题纯文本本身，不要引号、书名号、序号、前缀（如“标题：”）或末尾标点。".into(),
+            messages: vec![ChatMessage::User {
+                content: summary_input,
+            }],
+            tools: vec![],
+            thinking_level: ThinkingLevel::Off,
+            temperature: None,
+            session_id: None,
+        };
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut resp_res = self.ai.complete_stream(&req, tx.clone(), cancel.clone()).await;
+        if let Err(AiError::ProviderStatus { status: 401, .. }) = &resp_res {
+            if let Some((official_provider, _)) = parse_official_model_profile_id(&model.id) {
+                let prev_access = match &official_auth {
+                    Some(OfficialAuth::AnthropicOAuth { access_token })
+                    | Some(OfficialAuth::OpenAiCodex { access_token, .. })
+                    | Some(OfficialAuth::XaiOAuth { access_token }) => access_token.as_str(),
+                    Some(OfficialAuth::DeepSeekAccount { token }) => token.as_str(),
+                    None => "",
+                };
+                if let Ok(Some(fresh)) = self
+                    .official
+                    .force_refresh_auth(official_provider, prev_access)
+                    .await
+                {
+                    req.official_auth = Some(fresh);
+                    resp_res = self.ai.complete_stream(&req, tx, cancel).await;
+                }
+            }
+        }
+
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    error = %err,
+                    "background AI session title generation failed; keeping fallback title"
+                );
+                return;
+            }
+        };
+
+        if resp.usage.total_tokens() > 0 {
+            let cost = estimate_usage_cost_usd(&model.model_id, &resp.usage);
+            let _ = self
+                .store
+                .add_session_usage_with_cost(session_id, &resp.usage, cost);
+        }
+
+        let Some(clean_title) = sanitize_ai_session_title(&resp.text) else {
+            return;
+        };
+        if clean_title == expected_fallback_title {
+            // Mark as AI-finalized without emitting a redundant UI flash.
+            let _ = self.store.apply_auto_session_title(
+                session_id,
+                &clean_title,
+                "ai",
+                Some(expected_fallback_title),
+                false,
+            );
+            return;
+        }
+
+        if let Ok(Some(updated)) = self.store.apply_auto_session_title(
+            session_id,
+            &clean_title,
+            "ai",
+            Some(expected_fallback_title),
+            false,
+        ) {
+            let _ = self.event_tx.send(SessionEvent::SessionTitleUpdated {
+                session_id: session_id.to_string(),
+                title: updated.title,
+            });
+        }
     }
 
     pub(crate) fn build_session_prompt_bundle(
@@ -3500,20 +3819,26 @@ fn transcript_to_messages(
             TranscriptRole::System => {}
             TranscriptRole::User => {
                 let mut text = item.content.clone();
+                let maybe_imgs = user_images
+                    .and_then(|map| map.get(&item.id))
+                    .filter(|imgs| !imgs.is_empty());
+                if text.trim().is_empty() && maybe_imgs.is_some() {
+                    text = "请查看附带的图片".to_string();
+                }
                 if let Some(ref ctx) = item.prompt_context {
                     if !ctx.trim().is_empty() {
-                        text.push_str("\n\n");
+                        if !text.is_empty() {
+                            text.push_str("\n\n");
+                        }
                         text.push_str(ctx);
                     }
                 }
-                if let Some(imgs) = user_images.and_then(|map| map.get(&item.id)) {
-                    if !imgs.is_empty() {
-                        messages.push(ChatMessage::UserWithImages {
-                            content: text,
-                            images: imgs.clone(),
-                        });
-                        continue;
-                    }
+                if let Some(imgs) = maybe_imgs {
+                    messages.push(ChatMessage::UserWithImages {
+                        content: text,
+                        images: imgs.clone(),
+                    });
+                    continue;
                 }
                 messages.push(ChatMessage::User { content: text });
             }
@@ -5064,5 +5389,149 @@ mod tests {
         let snap2 = pending_reference_snapshot(b2.reference_snapshot.as_deref(), &[u1]).unwrap();
         assert!(snap2.contains("README_V2_EDITED"));
         assert!(snap2.contains("使用简体中文"));
+    }
+
+    #[tokio::test]
+    async fn two_stage_auto_session_title_updates_and_respects_manual_lock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut req_idx = 0usize;
+            while req_idx < 2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                req_idx += 1;
+                let mut raw = Vec::new();
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&raw[..end]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw);
+                let reply_text = if req_str.contains("对话标题生成器") {
+                    "优化侧边栏会话标题"
+                } else {
+                    "好的，我来帮你分析并优化侧边栏会话标题显示。"
+                };
+                let body = format!(
+                    "data: {{\"id\":\"chatcmpl-1\",\"choices\":[{{\"delta\":{{\"content\":\"{reply_text}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let data_dir = tempdir().unwrap();
+        let ws_dir = tempdir().unwrap();
+        let (store, _) = Store::open(data_dir.path()).unwrap();
+        let ws = store.ensure_workspace(ws_dir.path(), Some("ws")).unwrap();
+        let model = store
+            .upsert_model(wuming_store::UpsertModelInput {
+                name: "mock-title-llm".into(),
+                provider: ProviderKind::OpenAiCompatible,
+                base_url: format!("http://{addr}/v1"),
+                model_id: "gpt-4o-mini".into(),
+                api_key: Some("sk-test".into()),
+                context_window: 128_000,
+                max_output_tokens: 1_024,
+                set_default: true,
+            })
+            .unwrap();
+
+        let session = store
+            .create_session(
+                &ws.id,
+                None,
+                &model.id,
+                SandboxPolicy::WorkspaceWrite,
+                ApprovalPolicy::Never,
+            )
+            .unwrap();
+        assert_eq!(session.title, "新对话");
+
+        let orch = Orchestrator::new(store.clone());
+        let mut rx = orch.subscribe();
+
+        let run = orch
+            .run_turn(
+                &session.id,
+                "另外就是这个地方不管发什么都是显示新对话，需要优化一下看看市面上怎么显示的",
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Completed);
+
+        // Wait up to 3s for Stage-2 background AI title update event.
+        let mut observed_titles = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if observed_titles.iter().any(|t| t == "优化侧边栏会话标题") {
+                break;
+            }
+            match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
+                Ok(Ok(SessionEvent::SessionTitleUpdated { session_id, title }))
+                    if session_id == session.id =>
+                {
+                    observed_titles.push(title);
+                }
+                Ok(Ok(_)) => continue,
+                _ => {}
+            }
+        }
+        let _ = server.await;
+
+        assert!(
+            observed_titles.len() >= 2,
+            "expected both Stage-1 fallback and Stage-2 AI title events, got: {observed_titles:?}"
+        );
+        assert!(observed_titles[0].starts_with("另外就是这个地方"));
+        assert_eq!(observed_titles.last().unwrap(), "优化侧边栏会话标题");
+        assert_eq!(store.get_session(&session.id).unwrap().title, "优化侧边栏会话标题");
+        assert_eq!(store.get_session_title_source(&session.id).unwrap(), "ai");
+
+        // Manual rename locks title so later turns never alter it.
+        store.rename_session(&session.id, "自定义固定标题").unwrap();
+        assert_eq!(store.get_session_title_source(&session.id).unwrap(), "user");
+        assert!(store
+            .apply_auto_session_title(&session.id, "不应覆盖", "ai", None, false)
+            .unwrap()
+            .is_none());
+        assert_eq!(store.get_session(&session.id).unwrap().title, "自定义固定标题");
     }
 }

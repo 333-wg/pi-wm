@@ -78,7 +78,9 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -98,9 +100,11 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-    TreeScope_Subtree, UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_IsPasswordPropertyId,
-    UIA_LegacyIAccessiblePatternId, UIA_PROPERTY_ID, UIA_SelectionItemPatternId,
-    UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    TreeScope_Subtree, UIA_ExpandCollapsePatternId, UIA_InvokePatternId,
+    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_PROPERTY_ID,
+    UIA_RangeValueValuePropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, IsWindowEnabled, MapVirtualKeyW, SendInput, VkKeyScanExW,
@@ -154,9 +158,14 @@ use crate::win_core::{
 };
 
 const TRANSPARENT_KEY_RGB: u32 = 0x00FF_00FF;
-const UIA_TIMEOUT_MS: u32 = 2_000;
-const MAX_UIA_NODES: usize = 3000;
-const MAX_UIA_DEPTH: usize = 40;
+const UIA_TIMEOUT_MS: u32 = 450;
+
+const _: () = {
+    assert!(UIA_ValueValuePropertyId.0 == uia::property::VALUE_VALUE);
+    assert!(UIA_RangeValueValuePropertyId.0 == uia::property::RANGE_VALUE);
+    assert!(UIA_SelectionItemIsSelectedPropertyId.0 == uia::property::SELECTION_IS_SELECTED);
+    assert!(UIA_ToggleToggleStatePropertyId.0 == uia::property::TOGGLE_STATE);
+};
 const MAX_ANCESTOR_DEPTH: usize = 40;
 const WGC_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const WGC_FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
@@ -1504,6 +1513,9 @@ impl WinAxState {
                 for id in uia::property::DIALOG {
                     let _ = c.AddProperty(UIA_PROPERTY_ID(id));
                 }
+                for id in uia::property::VALUES {
+                    let _ = c.AddProperty(UIA_PROPERTY_ID(id));
+                }
                 c.SetTreeScope(TreeScope_Subtree)
                     .map_err(|e| format!("uia tree scope: {e}"))?;
                 let cond = uia
@@ -1519,25 +1531,88 @@ impl WinAxState {
         Ok((self.uia.as_ref().unwrap(), self.cache.as_ref().unwrap()))
     }
 
-    unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
+    unsafe fn cached_opt_bool(e: &IUIAutomationElement, id: i32) -> Option<bool> {
         e.GetCachedPropertyValue(UIA_PROPERTY_ID(id))
             .ok()
             .and_then(|v| bool::try_from(&v).ok())
-            .unwrap_or(false)
     }
 
-    fn read_node(
+    unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
+        Self::cached_opt_bool(e, id).unwrap_or(false)
+    }
+
+    /// Pure single-trip cached value read (ZERO extra COM IPC calls, 0ms per node!).
+    /// Password fields and descendants under passwords are NEVER read.
+    fn read_cached_value(
+        e: &IUIAutomationElement,
+        control_type: i32,
+        is_password: bool,
+        under_password: bool,
+    ) -> Option<String> {
+        if is_password || under_password {
+            return None;
+        }
+        unsafe {
+            if uia::reads_value(control_type, is_password, under_password) {
+                if let Ok(v) = e.GetCachedPropertyValue(UIA_ValueValuePropertyId) {
+                    if let Ok(bstr) = BSTR::try_from(&v) {
+                        let s = bstr.to_string();
+                        if !s.is_empty() {
+                            return Some(uia::clip_value(&s));
+                        }
+                    }
+                }
+            }
+            if control_type == uia::control::CHECK_BOX {
+                if let Ok(v) = e.GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId) {
+                    if let Ok(st) = i32::try_from(&v) {
+                        return Some(match st {
+                            1 => "1".into(),
+                            2 => "2".into(),
+                            _ => "0".into(),
+                        });
+                    }
+                }
+            }
+            if matches!(
+                control_type,
+                uia::control::RADIO_BUTTON | uia::control::TAB_ITEM
+            ) {
+                if let Ok(v) = e.GetCachedPropertyValue(UIA_SelectionItemIsSelectedPropertyId) {
+                    if let Ok(sel) = bool::try_from(&v) {
+                        return Some(if sel { "1".into() } else { "0".into() });
+                    }
+                }
+            }
+            if matches!(control_type, uia::control::SLIDER | uia::control::SPINNER) {
+                if let Ok(v) = e.GetCachedPropertyValue(UIA_RangeValueValuePropertyId) {
+                    if let Ok(val) = f64::try_from(&v) {
+                        let s = if (val - val.round()).abs() < 1e-6 {
+                            format!("{}", val.round() as i64)
+                        } else {
+                            format!("{val:.2}")
+                        };
+                        return Some(s);
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    fn read_one_node(
         store: &mut Vec<IUIAutomationElement>,
         e: &IUIAutomationElement,
         under_password: bool,
-        depth: usize,
     ) -> UiaElement {
         unsafe {
             let control_type = e.CachedControlType().map(|c| c.0).unwrap_or(0);
             let is_password = e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true);
             let r = e.CachedBoundingRectangle().unwrap_or_default();
-            let mut out = UiaElement {
-                handle: store.len(),
+            let handle = store.len();
+            store.push(e.clone());
+            UiaElement {
+                handle,
                 control_type,
                 name: e.CachedName().map(|s| s.to_string()).unwrap_or_default(),
                 automation_id: e
@@ -1548,6 +1623,7 @@ impl WinAxState {
                     .CachedHelpText()
                     .map(|s| s.to_string())
                     .unwrap_or_default(),
+                value: Self::read_cached_value(e, control_type, is_password, under_password),
                 is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 is_password,
                 has_keyboard_focus: e
@@ -1572,34 +1648,66 @@ impl WinAxState {
                     (r.bottom - r.top) as i64,
                 ],
                 ..Default::default()
-            };
-            store.push(e.clone());
-            if uia::reads_value(control_type, is_password, under_password) {
-                if let Ok(p) =
-                    e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                {
-                    if let Ok(v) = p.CurrentValue() {
-                        out.value = Some(uia::clip_value(&v.to_string()));
-                    }
-                }
             }
-            if depth < MAX_UIA_DEPTH && store.len() < MAX_UIA_NODES {
-                if let Ok(children) = e.GetCachedChildren() {
-                    let n = children.Length().unwrap_or(0);
-                    for i in 0..n {
-                        if store.len() >= MAX_UIA_NODES {
-                            break;
-                        }
-                        if let Ok(c) = children.GetElement(i) {
-                            let child =
-                                Self::read_node(store, &c, under_password || is_password, depth + 1);
-                            out.children.push(child);
-                        }
-                    }
-                }
-            }
-            out
         }
+    }
+
+    fn read_tree(
+        store: &mut Vec<IUIAutomationElement>,
+        root: &IUIAutomationElement,
+        budget: &mut uia::Budget,
+    ) -> Option<UiaElement> {
+        struct CachedWrap(IUIAutomationElement);
+        impl uia::Cached for CachedWrap {
+            fn is_offscreen(&self) -> Option<bool> {
+                unsafe { WinAxState::cached_opt_bool(&self.0, uia::property::IS_OFFSCREEN) }
+            }
+            fn is_password(&self) -> bool {
+                unsafe {
+                    self.0
+                        .CachedIsPassword()
+                        .map(|b| b.as_bool())
+                        .unwrap_or(true)
+                }
+            }
+            fn has_focus(&self) -> bool {
+                unsafe {
+                    self.0
+                        .CachedHasKeyboardFocus()
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false)
+                }
+            }
+            fn rect(&self) -> [i64; 4] {
+                let r = unsafe { self.0.CachedBoundingRectangle().unwrap_or_default() };
+                [
+                    r.left as i64,
+                    r.top as i64,
+                    (r.right - r.left) as i64,
+                    (r.bottom - r.top) as i64,
+                ]
+            }
+            fn children(&self) -> impl Iterator<Item = Self> {
+                let mut out = Vec::new();
+                if let Ok(ch) = unsafe { self.0.GetCachedChildren() } {
+                    let n = unsafe { ch.Length().unwrap_or(0) };
+                    for i in 0..n {
+                        if let Ok(el) = unsafe { ch.GetElement(i) } {
+                            out.push(CachedWrap(el));
+                        }
+                    }
+                }
+                out.into_iter()
+            }
+        }
+        uia::read_subtree(
+            &CachedWrap(root.clone()),
+            false,
+            0,
+            None,
+            budget,
+            &mut |node, under_pw| Self::read_one_node(store, &node.0, under_pw),
+        )
     }
 
     fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
@@ -1704,7 +1812,12 @@ impl WinAxState {
         if target.is_none() && hwnds_to_walk.len() > 1 {
             hwnds_to_walk.truncate(1);
         }
+        // Strict 300ms budget so giant Chromium/Electron DOMs NEVER hang desktop actions!
+        let mut budget = uia::Budget::with_timeout(Duration::from_millis(300));
         for hwnd in hwnds_to_walk {
+            if budget.spent() {
+                break;
+            }
             let (pid, root_raw) = owner_of(hwnd_from_raw(hwnd));
             if pid != binding.pid {
                 continue;
@@ -1716,9 +1829,10 @@ impl WinAxState {
             let Ok(root_el) = (unsafe { uia.ElementFromHandleBuildCache(root_hwnd, &cache) }) else {
                 continue;
             };
-            let mut tree = Self::read_node(&mut self.store, &root_el, false, 0);
-            Self::map_rects(&mut tree, region, frame_size);
-            self.last.push(tree);
+            if let Some(mut tree) = Self::read_tree(&mut self.store, &root_el, &mut budget) {
+                Self::map_rects(&mut tree, region, frame_size);
+                self.last.push(tree);
+            }
         }
 
         if let Ok(focus_h) = focus_window_of(binding) {
@@ -1727,16 +1841,24 @@ impl WinAxState {
             }
         }
         self.last_target = Some(binding);
+        let app_name = proc_image_path(binding.pid).and_then(|p| {
+            p.rsplit(['\\', '/'])
+                .next()
+                .map(|s| s.trim_end_matches(".exe").trim_end_matches(".EXE").to_string())
+                .filter(|s| !s.is_empty())
+        });
         let start = memo_start_time();
-        let (items, truncated) =
-            uia::build_element_table(&self.last, Some(binding), &start, frame_size);
-        ElementTable::from_elements(
+        let (items, offscreen, truncated) =
+            uia::build_element_table_full(&self.last, Some(binding), &start, frame_size);
+        ElementTable::from_elements_with_meta(
             format!("win-ax-{frame_seq}"),
             frame_seq,
             frame_size[0] as i64,
             frame_size[1] as i64,
             items,
+            offscreen,
             truncated,
+            app_name,
         )
     }
 
@@ -4545,6 +4667,46 @@ impl WindowsDesktopBackend {
         None
     }
 
+    fn find_registry_app_path(candidates: &[String]) -> Option<String> {
+        for cand in candidates {
+            let clean = cand.trim().trim_end_matches(".exe").trim_end_matches(".EXE");
+            if clean.is_empty() || clean.contains(['\\', '/', ':', '*']) {
+                continue;
+            }
+            let subkey = format!(
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{clean}.exe"
+            );
+            let subkey_w = to_wide(&subkey);
+            for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+                let mut buf = [0u16; 1024];
+                let mut size = (buf.len() * size_of::<u16>()) as u32;
+                let ok = unsafe {
+                    RegGetValueW(
+                        hive,
+                        PCWSTR(subkey_w.as_ptr()),
+                        PCWSTR::null(),
+                        RRF_RT_REG_SZ,
+                        None,
+                        Some(buf.as_mut_ptr() as *mut c_void),
+                        Some(&mut size),
+                    )
+                    .is_ok()
+                };
+                if ok && size >= 2 {
+                    let len = (size as usize / 2).saturating_sub(1);
+                    let path = String::from_utf16_lossy(&buf[..len])
+                        .trim()
+                        .trim_matches('"')
+                        .to_string();
+                    if !path.is_empty() && std::path::Path::new(&path).exists() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn open_target(
         target: &str,
         mode: Mode,
@@ -4559,8 +4721,10 @@ impl WindowsDesktopBackend {
         }
 
         let lower = raw.to_ascii_lowercase();
-        let is_safe_win_settings =
-            lower == "ms-settings:" || lower.starts_with("ms-settings:") || lower == "ms-screenclip:";
+        let is_safe_win_settings = lower == "ms-settings:"
+            || lower.starts_with("ms-settings:")
+            || lower == "ms-screenclip:"
+            || lower.starts_with("windowsdefender:");
         if !is_safe_win_settings {
             if let Some(reason) = crate::links::link_error(raw) {
                 return Err(format!("bad_command: {reason}"));
@@ -4641,6 +4805,9 @@ impl WindowsDesktopBackend {
                 "桌面" | "desktop" => Some(std::path::PathBuf::from(&profile).join("Desktop")),
                 "下载" | "downloads" => Some(std::path::PathBuf::from(&profile).join("Downloads")),
                 "文档" | "documents" => Some(std::path::PathBuf::from(&profile).join("Documents")),
+                "图片" | "pictures" => Some(std::path::PathBuf::from(&profile).join("Pictures")),
+                "音乐" | "music" => Some(std::path::PathBuf::from(&profile).join("Music")),
+                "视频" | "videos" | "movies" => Some(std::path::PathBuf::from(&profile).join("Videos")),
                 _ => None,
             };
             if let Some(p) = folder {
@@ -4653,18 +4820,33 @@ impl WindowsDesktopBackend {
             }
         }
 
+        // Direct Windows Settings / Defender / system utility URIs & well-known sites
         let direct_sys: Option<&str> = match norm.as_str() {
             "记事本" | "notepad" => Some("notepad.exe"),
             "计算器" | "calc" | "calculator" => Some("calc.exe"),
             "画图" | "paint" | "mspaint" => Some("mspaint.exe"),
-            "资源管理器" | "文件资源管理器" | "我的电脑" | "此电脑" | "explorer" => {
+            "资源管理器" | "文件资源管理器" | "我的电脑" | "此电脑" | "explorer" | "fileexplorer" => {
                 Some("explorer.exe")
             }
-            "设置" | "系统设置" | "settings" => Some("ms-settings:"),
-            "任务管理器" | "taskmgr" => Some("taskmgr.exe"),
+            "设置" | "系统设置" | "settings" | "systemsettings" => Some("ms-settings:"),
+            "防火墙" | "windows防火墙" | "防火墙和网络保护" | "firewall" => {
+                Some("windowsdefender://network")
+            }
+            "windows安全中心" | "安全中心" | "windowssecurity" | "defender" => {
+                Some("windowsdefender://home")
+            }
+            "蓝牙" | "蓝牙设置" | "bluetooth" => Some("ms-settings:bluetooth"),
+            "wifi" | "无线网络" | "网络设置" | "wifisettings" => Some("ms-settings:network-wifi"),
+            "声音设置" | "音量设置" | "soundsettings" => Some("ms-settings:sound"),
+            "显示设置" | "屏幕设置" | "displaysettings" => Some("ms-settings:display"),
+            "个性化" | "主题设置" | "深色模式" | "colorsettings" => Some("ms-settings:colors"),
+            "应用设置" | "卸载程序" | "appssettings" => Some("ms-settings:appsfeatures"),
+            "windows更新" | "系统更新" | "windowsupdate" => Some("ms-settings:windowsupdate"),
+            "时间和语言" | "日期和时间" => Some("ms-settings:dateandtime"),
+            "任务管理器" | "taskmgr" | "taskmanager" => Some("taskmgr.exe"),
             "命令行" | "cmd" => Some("cmd.exe"),
             "终端" | "terminal" | "powershell" => Some("powershell.exe"),
-            "截图" | "截图工具" => Some("ms-screenclip:"),
+            "截图" | "截图工具" | "snippingtool" => Some("ms-screenclip:"),
             "qq邮箱" | "qqmail" => Some("https://mail.qq.com"),
             "网易邮箱" | "163邮箱" => Some("https://mail.163.com"),
             "百度" | "baidu" => Some("https://www.baidu.com"),
@@ -4677,6 +4859,13 @@ impl WindowsDesktopBackend {
             "小红书" => Some("https://www.xiaohongshu.com"),
             "github" => Some("https://github.com"),
             "youtube" | "油管" => Some("https://www.youtube.com"),
+            "gmail" => Some("https://mail.google.com"),
+            "googledrive" => Some("https://drive.google.com"),
+            "googledocs" => Some("https://docs.google.com"),
+            "googlemaps" => Some("https://maps.google.com"),
+            "wikipedia" | "维基百科" => Some("https://wikipedia.org"),
+            "reddit" => Some("https://reddit.com"),
+            "linkedin" | "领英" => Some("https://linkedin.com"),
             "deepseek" => Some("https://chat.deepseek.com"),
             _ => None,
         };
@@ -4688,8 +4877,9 @@ impl WindowsDesktopBackend {
 
         let mut candidates: Vec<String> = vec![cleaned.to_string()];
         let extra: &[&str] = match norm.as_str() {
-            "微信" | "wechat" => &["微信", "WeChat"],
+            "微信" | "wechat" => &["微信", "WeChat", "Weixin"],
             "qq" | "腾讯qq" => &["QQ", "腾讯QQ", "TIM"],
+            "qq音乐" | "qqmusic" => &["QQ音乐", "QQMusic"],
             "qq游戏" | "qq游戏大厅" | "qqgame" => &["QQ游戏", "QQGame"],
             "edge" | "edge浏览器" | "微软浏览器" | "microsoftedge" | "msedge" => {
                 &["Microsoft Edge", "msedge"]
@@ -4717,23 +4907,8 @@ impl WindowsDesktopBackend {
             }
         }
 
-        if let Some(shortcut_path) = Self::find_windows_shortcut(&candidates) {
-            let pstr = shortcut_path.to_string_lossy().to_string();
-            if Self::shell_execute(&pstr, mode).is_ok() {
-                let stem = shortcut_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(cleaned);
-                return Ok(format!("opened {stem} ({pstr})"));
-            }
-        }
-
-        for cand in &candidates {
-            if Self::shell_execute(cand, mode).is_ok() {
-                return Ok(format!("opened {cand}"));
-            }
-        }
-
+        // 1. Focus an already-running visible/minimized window FIRST (instant, avoids duplicate instances
+        //    and uses `force_focus_window` so Windows Foreground Lock never blocks activation!).
         let norm_cands: Vec<String> = candidates
             .iter()
             .map(|c| Self::normalize_app_key(c))
@@ -4750,36 +4925,70 @@ impl WindowsDesktopBackend {
             let norm_title = Self::normalize_app_key(&w.title);
             if norm_cands
                 .iter()
-                .any(|c| !c.is_empty() && (norm_exe == *c || norm_title.contains(c)))
+                .any(|c| !c.is_empty() && (norm_exe == *c || (c.chars().count() >= 2 && norm_title.contains(c))))
             {
                 let hwnd = hwnd_from_raw(raw_hwnd);
                 if mode == Mode::Drive {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd);
-                    }
+                    force_focus_window(hwnd);
                 }
                 return Ok(format!("focused running app {}", w.title));
             }
         }
 
-        // Drive-mode fallback (sayhand style): open via Start menu search so any installed UWP/portable app works!
-        if mode == Mode::Drive && !cleaned.is_empty() && !cleaned.contains(['\\', '/', ':']) {
+        // 2. Desktop / Start Menu shortcuts (`.lnk` / `.url`)
+        if let Some(shortcut_path) = Self::find_windows_shortcut(&candidates) {
+            let pstr = shortcut_path.to_string_lossy().to_string();
+            if Self::shell_execute(&pstr, mode).is_ok() {
+                let stem = shortcut_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(cleaned);
+                return Ok(format!("opened {stem} ({pstr})"));
+            }
+        }
+
+        // 3. Windows Registry `App Paths` (finds installed apps even without a Desktop/Start Menu shortcut)
+        if let Some(reg_path) = Self::find_registry_app_path(&candidates) {
+            if Self::shell_execute(&reg_path, mode).is_ok() {
+                return Ok(format!("opened {cleaned} ({reg_path})"));
+            }
+        }
+
+        // 4. Direct ShellExecute by candidate name (PATH / registered protocols)
+        for cand in &candidates {
+            if Self::shell_execute(cand, mode).is_ok() {
+                return Ok(format!("opened {cand}"));
+            }
+        }
+
+        // 5. Drive-mode fallback: ONLY use Start menu search for genuine short app names (<= 10 chars,
+        //    never full sentences!) AND verify a real new non-Start-Menu window actually opened!
+        let looks_like_short_app_name = !cleaned.is_empty()
+            && cleaned.chars().count() <= 10
+            && !cleaned.contains(['\\', '/', ':', '，', ',', '。', '？', '?'])
+            && ![
+                "更换", "切换", "修改", "调整", "设置界面", "模型", "语音", "声音", "窗口", "关闭",
+                "退出", "查找", "搜索", "点击",
+            ]
+            .iter()
+            .any(|kw| cleaned.contains(kw));
+        if mode == Mode::Drive && looks_like_short_app_name {
+            let prev_fg = unsafe { GetForegroundWindow() }.0 as isize;
             let (screen, layout) = screen_and_layout();
             let mut held = Held::default();
             let open_win = vec![
                 PlannedEvent::KeyDown { key: "cmd".into() },
-                PlannedEvent::Sleep { ms: 25 },
+                PlannedEvent::Sleep { ms: 30 },
                 PlannedEvent::KeyUp { key: "cmd".into() },
-                PlannedEvent::Sleep { ms: 380 },
+                PlannedEvent::Sleep { ms: 420 },
                 PlannedEvent::Unicode {
                     text: cleaned.to_string(),
                 },
-                PlannedEvent::Sleep { ms: 480 },
+                PlannedEvent::Sleep { ms: 550 },
                 PlannedEvent::KeyDown {
                     key: "return".into(),
                 },
-                PlannedEvent::Sleep { ms: 25 },
+                PlannedEvent::Sleep { ms: 30 },
                 PlannedEvent::KeyUp {
                     key: "return".into(),
                 },
@@ -4799,12 +5008,46 @@ impl WindowsDesktopBackend {
             )
             .is_ok()
             {
-                return Ok(format!("opened {cleaned} via Start menu"));
+                // ONLY claim success if a real non-Start-Menu, non-SearchHost window actually came forward!
+                let wait_t0 = Instant::now();
+                while wait_t0.elapsed() < Duration::from_millis(1200) {
+                    let fg = unsafe { GetForegroundWindow() }.0 as isize;
+                    if fg != 0 && fg != prev_fg {
+                        let hwnd = hwnd_from_raw(fg);
+                        let cls = class_name_of(hwnd);
+                        let (pid, _) = owner_of(hwnd);
+                        let exe_low = proc_image_path(pid)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let is_start_ui = cls == "Windows.UI.Core.CoreWindow"
+                            || exe_low.contains("searchhost")
+                            || exe_low.contains("startmenuexperiencehost");
+                        if !is_start_ui && !is_own_or_hud_window(hwnd, pid) {
+                            return Ok(format!("opened {cleaned}"));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                // Nothing opened — dismiss Start menu with Esc and return Err so the Vision Planner takes over!
+                let esc = vec![
+                    PlannedEvent::KeyDown { key: "escape".into() },
+                    PlannedEvent::Sleep { ms: 20 },
+                    PlannedEvent::KeyUp { key: "escape".into() },
+                ];
+                let _ = keys::drive(
+                    &esc,
+                    screen,
+                    &layout_lookup(layout),
+                    &mut held,
+                    &mut send_records,
+                    &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+                    &mut no_watch,
+                );
             }
         }
 
         Err(format!(
-            "在桌面、开始菜单和系统路径中都未找到「{cleaned}」，请确认该软件已安装或直接说出它的快捷方式名称"
+            "在桌面、开始菜单、注册表和系统路径中都未找到「{cleaned}」，请确认该软件已安装或直接说出它的快捷方式名称"
         ))
     }
 }
@@ -4907,6 +5150,36 @@ impl DesktopBackend for WindowsDesktopBackend {
             }
         }
         Err(format!("未找到正在运行的应用窗口 '{app_name}'"))
+    }
+
+    fn find_or_open_target_binding(
+        &self,
+        app_name: &str,
+        mode: Mode,
+    ) -> Result<(TargetBinding, String), String> {
+        if let Some(refused) = winlist::refusal(app_name) {
+            return Err(refused);
+        }
+        let win_dir = crate::win_core::launch::windows_dir(std::env::var_os("SystemRoot"));
+        let mut find_fn = |name: &str| self.find_target_binding(name);
+        let mut folder_fn = || {
+            let raws = enumerate_raw_windows();
+            let pid = crate::win_core::launch::folder_owner(&raws, &proc_image_path)?;
+            let start = proc_start_time(pid)?;
+            Some((TargetBinding { pid, start_time: start }, "explorer".to_string()))
+        };
+        let mut start_fn =
+            |l: &crate::win_core::launch::Launch| crate::win_core::launch::start_detached(l, &win_dir);
+        crate::win_core::launch::find_or_open(
+            app_name,
+            mode,
+            &win_dir,
+            &mut find_fn,
+            &mut folder_fn,
+            &mut start_fn,
+            crate::win_core::launch::OPEN_WAIT,
+            crate::win_core::launch::OPEN_POLL,
+        )
     }
 
     fn capture_frame(
@@ -5132,6 +5405,15 @@ impl DesktopBackend for WindowsDesktopBackend {
         let via = inp.0.post_drive(&events, target)?;
         if matches!(cmd.verb.as_str(), "click" | "double") {
             inp.0.last_clicked_px = Some((cmd.int("x"), cmd.int("y")));
+        }
+        // When `press win` opens the Windows Start menu, wait briefly so a chained `type "..."`
+        // in the same turn lands cleanly in the Start search box instead of racing it!
+        if cmd.verb == "press" {
+            let ks = cmd.keys_arg();
+            if ks.len() == 1 && matches!(ks[0].as_str(), "cmd" | "win") {
+                drop(inp);
+                std::thread::sleep(Duration::from_millis(320));
+            }
         }
         Ok(format!("{via}: {}", cmd.verb))
     }

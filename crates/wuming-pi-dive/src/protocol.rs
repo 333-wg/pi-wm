@@ -353,6 +353,10 @@ pub struct AxElement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offscreen: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient: Option<String>,

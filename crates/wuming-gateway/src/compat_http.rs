@@ -943,6 +943,7 @@ async fn upload_artifact(
                 "id": meta.id,
                 "name": meta.filename,
                 "mimeType": meta.mime_type,
+                "size": meta.size_bytes,
                 "sizeBytes": meta.size_bytes,
                 "sha256": meta.sha256,
                 "kind": kind,

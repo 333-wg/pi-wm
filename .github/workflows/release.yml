@@ -140,30 +140,35 @@ jobs:
           IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
         run: |
           set -euo pipefail
-          sed 's/^          //' > release-notes.md <<'EOF'
-          ## Pi-Wm 纯 Rust 原生版（Windows & macOS）
+          NOTES_FILE="docs/releases/${TAG_NAME}.md"
+          if [[ -f "$NOTES_FILE" ]]; then
+            cp "$NOTES_FILE" release-notes.md
+          else
+            sed 's/^            //' > release-notes.md <<'EOF'
+            ## Pi-Wm 纯 Rust 原生版（Windows & macOS）
 
-          零 Node.js、零 Electron、零 Python，单文件开箱即用的本地优先 AI 工作台。
+            零 Node.js、零 Electron、零 Python，单文件开箱即用的本地优先 AI 工作台。
 
-          ### 下载说明
-          - **Windows (x64)**：下载 `Pi-Wm-*-Setup-x64.exe`（标准安装包）或 `Pi-Wm-*-windows-x64-portable.zip`（免安装便携版）。
-          - **macOS Apple Silicon (M1/M2/M3/M4)**：下载 `Pi-Wm-*-mac-arm64.dmg`（或 `.zip`）。
-          - **macOS Intel**：下载 `Pi-Wm-*-mac-x64.dmg`（或 `.zip`）。
+            ### 下载说明
+            - **Windows (x64)**：下载 `Pi-Wm-*-Setup-x64.exe`（标准安装包）或 `Pi-Wm-*-windows-x64-portable.zip`（免安装便携版）。
+            - **macOS Apple Silicon (M1/M2/M3/M4)**：下载 `Pi-Wm-*-mac-arm64.dmg`（或 `.zip`）。
+            - **macOS Intel**：下载 `Pi-Wm-*-mac-x64.dmg`（或 `.zip`）。
 
-          ### 首次打开提示（未代码签名开源构建）
-          - **Windows**：如遇 Microsoft Defender SmartScreen 提示，点击「更多信息」→「仍要运行」即可；也可对照 `.sha256` 校验文件完整性。
-          - **macOS**：将 `Pi-Wm.app` 拖入「应用程序」后，如提示“无法验证开发者”或“已损坏”，请在终端执行：
-            ```bash
-            xattr -cr /Applications/Pi-Wm.app
-            ```
-            然后正常打开。使用 Pi-Dive 看屏与语音功能时，按系统提示在「系统设置 → 隐私与安全性」中开启 **屏幕录制 / 辅助功能 / 麦克风** 权限即可。
+            ### 首次打开提示（未代码签名开源构建）
+            - **Windows**：如遇 Microsoft Defender SmartScreen 提示，点击「更多信息」→「仍要运行」即可；也可对照 `.sha256` 校验文件完整性。
+            - **macOS**：将 `Pi-Wm.app` 拖入「应用程序」后，如提示“无法验证开发者”或“已损坏”，请在终端执行：
+              ```bash
+              xattr -cr /Applications/Pi-Wm.app
+              ```
+              然后正常打开。使用 Pi-Dive 看屏与语音功能时，按系统提示在「系统设置 → 隐私与安全性」中开启 **屏幕录制 / 辅助功能 / 麦克风** 权限即可。
 
-          ### 当前版本已知说明
-          - 0.2.0 起全面切换为 **100% 纯 Rust 原生内核**，安装包体积大幅缩小，原 Electron 历史代码已归档至 `legacy-electron` 分支。
-          - 数据独立保存在用户目录 `~/.wuming-rust`，与旧版完全隔离，不会清空原有聊天记录。
-          - 当前纯 Rust 版暂未启用应用内自动更新，升级请下载新版本覆盖安装。
-          - Pi-Dive 屏幕画板指引浮层当前完整支持 Windows，macOS 原生画板浮层将在后续版本补齐。
-          EOF
+            ### 当前版本已知说明
+            - 0.2.0 起全面切换为 **100% 纯 Rust 原生内核**，安装包体积大幅缩小，原 Electron 历史代码已归档至 `legacy-electron` 分支。
+            - 数据独立保存在用户目录 `~/.wuming-rust`，与旧版完全隔离，不会清空原有聊天记录。
+            - 已支持应用内自动更新（设置 → 关于与更新）：直接检测 GitHub Releases 新版本、自动核对 SHA-256 校验值并一键重启安装。
+            - Pi-Dive 屏幕画板指引浮层当前完整支持 Windows，macOS 原生画板浮层将在后续版本补齐。
+            EOF
+          fi
 
           DRAFT_FLAG=""
           if [[ "$IS_DRAFT" == "true" ]]; then

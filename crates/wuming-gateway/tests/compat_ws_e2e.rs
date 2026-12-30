@@ -509,6 +509,59 @@ async fn custom_model_two_step_discover_set_preserves_api_key_and_replaces_demo(
     assert_eq!(claude_get["settings"]["api"], "anthropic-messages");
     assert_eq!(claude_get["settings"]["name"], "Claude Sonnet 4.6");
 
+    // 4. Verify untitled session auto-titles on first turn and broadcasts via WS snapshot
+    let untitled = rpc(
+        &mut ws,
+        "t1",
+        json!({
+            "type": "session.create",
+            "workspaceId": ws_rec.id,
+            "model": { "provider": "demo", "id": "wuming-rust-demo-v1" },
+            "thinkingLevel": "off",
+            "sandboxMode": "workspace_write",
+            "approvalPolicy": "never"
+        }),
+    )
+    .await;
+    assert_eq!(untitled["snapshot"]["session"]["name"], "新对话");
+    let untitled_sid = untitled["snapshot"]["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let _ = rpc(
+        &mut ws,
+        "t2",
+        json!({
+            "type": "turn.prompt",
+            "sessionId": untitled_sid,
+            "content": [{ "type": "text", "text": "优化侧边栏会话标题展示逻辑" }]
+        }),
+    )
+    .await;
+
+    let mut saw_auto_title = false;
+    for _ in 0..40 {
+        if let Some(Ok(Message::Text(t))) = ws.next().await {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "event" && v["event"]["type"] == "session.snapshot" {
+                let snap = &v["event"]["snapshot"];
+                if snap["session"]["id"] == untitled_sid
+                    && snap["session"]["name"] == "优化侧边栏会话标题展示逻辑"
+                {
+                    saw_auto_title = true;
+                }
+                if snap["session"]["id"] == untitled_sid
+                    && snap["session"]["phase"] == "idle"
+                    && saw_auto_title
+                {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_auto_title, "expected WS snapshot to broadcast automatic session title");
+
     gw_server.abort();
     ai_server.abort();
 }

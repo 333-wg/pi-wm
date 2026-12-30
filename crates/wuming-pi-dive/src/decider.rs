@@ -16,6 +16,7 @@ use wuming_ai::{AiClient, ChatMessage, CompletionRequest, ImageAttachment, Offic
 use wuming_protocol::{ModelProfile, ThinkingLevel};
 
 use crate::commands::Command;
+use crate::elements::ElementTable;
 use crate::protocol::AxElement;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,4 +248,198 @@ impl<'a> ModelDecider<'a> {
             Err(e) => (false, 0.0, e),
         }
     }
+
+    /// Freefall `live/resolve.py::_choose` parity: fast text-only choice over the numbered UIA element table.
+    pub async fn choose_element<'b>(
+        &self,
+        target: &str,
+        table: &'b ElementTable,
+        max_choices: usize,
+    ) -> Option<(u32, &'b AxElement)> {
+        let mut usable: Vec<(u32, &'b AxElement)> = table
+            .elements
+            .iter()
+            .filter(|(_, el)| el.w > 0 && el.h > 0 && !el.is_password())
+            .map(|(&n, el)| (n, el))
+            .collect();
+        if usable.is_empty() {
+            return None;
+        }
+        usable.sort_by_key(|(_, el)| (el.y / 8, el.x));
+        usable.truncate(max_choices.max(1));
+
+        let mut options: Vec<String> = usable
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, el))| {
+                let name = el.display_name().unwrap_or("");
+                let val_part = el
+                    .value
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!(" = '{}'", v.chars().take(40).collect::<String>()))
+                    .unwrap_or_default();
+                format!("{}. {} '{}'{}", idx + 1, el.role, name.chars().take(48).collect::<String>(), val_part)
+            })
+            .collect();
+        options.push("none of these".into());
+
+        let q = vec![DecisionQuestion {
+            name: "target".into(),
+            kind: DecisionKind::Choice,
+            instructions: format!(
+                "Elements of the app on screen in reading order. Which option matches what the user means by: \"{target}\"? Pick \"none of these\" if none match."
+            ),
+            options: Some(options.clone()),
+            levels: None,
+        }];
+        let ans = self.decide(&q, None).await.ok()?;
+        let a = ans.into_iter().next()?;
+        if a.confidence < 0.4 {
+            return None;
+        }
+        let choice = a.value.as_str()?;
+        if choice.eq_ignore_ascii_case("none of these") {
+            return None;
+        }
+        if let Some(pos) = options.iter().position(|o| o == choice) {
+            return usable.get(pos).copied();
+        }
+        // Also tolerate bare numeric pick ("3")
+        if let Ok(n) = choice.trim().parse::<usize>() {
+            if n >= 1 && n <= usable.len() {
+                return usable.get(n - 1).copied();
+            }
+        }
+        None
+    }
+
+    /// Freefall `brain/setting_value.py` parity: verify a setting/toggle task against live UIA rows.
+    pub async fn verify_setting_rows(
+        &self,
+        task: &str,
+        rows: &[(u32, String)],
+    ) -> Result<Option<String>, String> {
+        if rows.is_empty() {
+            return Ok(Some("no control with a readable value is on screen".into()));
+        }
+        let listing: String = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (_, row))| format!("{}. {row}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut opts: Vec<String> = (1..=rows.len()).map(|i| i.to_string()).collect();
+        opts.push("not listed".into());
+        let pick_q = vec![DecisionQuestion {
+            name: "control_row".into(),
+            kind: DecisionKind::Choice,
+            instructions: format!(
+                "Task: {task}\nControls read from the app:\n{listing}\nWhich number is the control whose state the task asks to set? Answer \"not listed\" if none."
+            ),
+            options: Some(opts),
+            levels: None,
+        }];
+        let pick_ans = self.decide(&pick_q, None).await?;
+        let pick_str = pick_ans
+            .first()
+            .and_then(|a| a.value.as_str())
+            .unwrap_or("not listed")
+            .trim();
+        let Ok(idx) = pick_str.parse::<usize>() else {
+            return Ok(Some("the control the task names is not on screen".into()));
+        };
+        let Some((el_n, row_desc)) = rows.get(idx.saturating_sub(1)) else {
+            return Ok(Some("the control the task names is not on screen".into()));
+        };
+        let state_q = vec![DecisionQuestion {
+            name: "control_state".into(),
+            kind: DecisionKind::Predicate,
+            instructions: format!(
+                "Task: {task}\nControl: {row_desc}\nFor a switch or checkbox 1 means on and 0 means off; for a radio button 1 means selected. Is this control now in the state the task asks for?"
+            ),
+            options: None,
+            levels: None,
+        }];
+        let state_ans = self.decide(&state_q, None).await?;
+        let ok = state_ans
+            .first()
+            .and_then(|a| a.value.as_bool())
+            .unwrap_or(false);
+        if ok {
+            Ok(None)
+        } else {
+            Ok(Some(format!(
+                "#{el_n} {row_desc} is not in the state the task asks for"
+            )))
+        }
+    }
+}
+
+/// Fast direct Google Gemini structured JSON decider (works with saved Gemini API key, zero extra config).
+pub async fn decide_with_gemini_key(
+    api_key: &str,
+    questions: &[DecisionQuestion],
+    frame_jpeg_b64: Option<&str>,
+) -> Result<Vec<DecisionAnswer>, String> {
+    if questions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let http = crate::live::pooled_gemini_http_client()?;
+    let candidates = crate::live::discover_gemini_vision_candidates(api_key, false).await;
+    let model_id = candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "gemini-2.5-flash".into());
+    let spec = serde_json::to_string_pretty(questions).unwrap_or_default();
+    let prompt = format!(
+        "Answer each question strictly as a JSON array of objects with fields: name, value, confidence (0..1), reason.\n\
+         - For kind='predicate', value MUST be boolean (true/false).\n\
+         - For kind='choice', value MUST be one of the provided options.\n\
+         - For kind='score', value MUST be a number in 0..=1.\n\
+         Return ONLY the raw JSON array, no markdown fences.\n\nQuestions:\n{spec}"
+    );
+    let mut parts = vec![json!({ "text": prompt })];
+    if let Some(b64) = frame_jpeg_b64 {
+        parts.push(json!({
+            "inlineData": { "mimeType": "image/jpeg", "data": b64 }
+        }));
+    }
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+    );
+    let body = json!({
+        "contents": [{ "role": "user", "parts": parts }],
+        "generationConfig": {
+            "temperature": 0.0,
+            "maxOutputTokens": 512,
+            "responseMimeType": "application/json"
+        }
+    });
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        http.post(&url).header("x-goog-api-key", api_key).json(&body).send(),
+    )
+    .await
+    .map_err(|_| "gemini decider timeout".to_string())?
+    .map_err(|e| format!("gemini decider http error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("gemini decider status {}", resp.status()));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("gemini decider parse: {e}"))?;
+    let raw = val
+        .pointer("/candidates/0/content/parts/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let cleaned = raw
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    serde_json::from_str::<Vec<DecisionAnswer>>(cleaned)
+        .map_err(|e| format!("gemini decider invalid JSON: {e}"))
 }

@@ -374,6 +374,8 @@ pub mod uia {
         pub const HYPERLINK: i32 = 50005;
         pub const IMAGE: i32 = 50006;
         pub const LIST_ITEM: i32 = 50007;
+        pub const MENU: i32 = 50009;
+        pub const MENU_BAR: i32 = 50010;
         pub const MENU_ITEM: i32 = 50011;
         pub const RADIO_BUTTON: i32 = 50013;
         pub const SLIDER: i32 = 50015;
@@ -385,6 +387,7 @@ pub mod uia {
         pub const DOCUMENT: i32 = 50030;
         pub const SPLIT_BUTTON: i32 = 50031;
         pub const WINDOW: i32 = 50032;
+        pub const PANE: i32 = 50033;
     }
 
     pub mod property {
@@ -399,10 +402,15 @@ pub mod uia {
         pub const HELP_TEXT: i32 = 30013;
         pub const IS_PASSWORD: i32 = 30019;
         pub const NATIVE_WINDOW_HANDLE: i32 = 30020;
+        pub const IS_OFFSCREEN: i32 = 30022;
+        pub const VALUE_VALUE: i32 = 30045;
+        pub const RANGE_VALUE: i32 = 30047;
         pub const WINDOW_IS_MODAL: i32 = 30077;
+        pub const SELECTION_IS_SELECTED: i32 = 30079;
+        pub const TOGGLE_STATE: i32 = 30086;
         pub const IS_DIALOG: i32 = 30174;
 
-        pub const CACHED: [i32; 10] = [
+        pub const CACHED: [i32; 11] = [
             BOUNDING_RECTANGLE,
             PROCESS_ID,
             CONTROL_TYPE,
@@ -413,9 +421,135 @@ pub mod uia {
             HELP_TEXT,
             IS_PASSWORD,
             NATIVE_WINDOW_HANDLE,
+            IS_OFFSCREEN,
         ];
 
         pub const DIALOG: [i32; 3] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG];
+
+        /// Optional single-trip cached value properties (zero extra COM IPC roundtrips!).
+        pub const VALUES: [i32; 4] = [
+            VALUE_VALUE,
+            RANGE_VALUE,
+            SELECTION_IS_SELECTED,
+            TOGGLE_STATE,
+        ];
+    }
+
+    pub const MAX_NODES: usize = 800;
+    pub const MAX_SEEN: usize = 8_000;
+    pub const MAX_DEPTH: usize = 24;
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct Budget {
+        pub kept: usize,
+        pub seen: usize,
+        pub deadline: Option<std::time::Instant>,
+    }
+
+    impl Budget {
+        pub fn with_timeout(max_dur: std::time::Duration) -> Self {
+            Self {
+                kept: 0,
+                seen: 0,
+                deadline: Some(std::time::Instant::now() + max_dur),
+            }
+        }
+
+        pub fn spent(&self) -> bool {
+            if self.kept >= MAX_NODES || self.seen >= MAX_SEEN {
+                return true;
+            }
+            if let Some(dl) = self.deadline {
+                if (self.seen & 15) == 0 && std::time::Instant::now() >= dl {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    pub trait Cached: Sized {
+        fn is_offscreen(&self) -> Option<bool>;
+        fn is_password(&self) -> bool;
+        fn has_focus(&self) -> bool;
+        fn rect(&self) -> [i64; 4];
+        fn children(&self) -> impl Iterator<Item = Self>;
+    }
+
+    fn shown(rect: [i64; 4], view: Option<[i64; 4]>) -> bool {
+        let (cx, cy) = (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2);
+        rect[2] > 1
+            && rect[3] > 1
+            && view.is_none_or(|v| cx >= v[0] && cy >= v[1] && cx < v[0] + v[2] && cy < v[1] + v[3])
+    }
+
+    fn narrow(view: Option<[i64; 4]>, rect: [i64; 4]) -> Option<[i64; 4]> {
+        if rect[2] <= 0 || rect[3] <= 0 {
+            return view;
+        }
+        let Some(v) = view else {
+            return Some(rect);
+        };
+        let (left, top) = (v[0].max(rect[0]), v[1].max(rect[1]));
+        let (right, bottom) = (
+            (v[0] + v[2]).min(rect[0] + rect[2]),
+            (v[1] + v[3]).min(rect[1] + rect[3]),
+        );
+        Some(if right > left && bottom > top {
+            [left, top, right - left, bottom - top]
+        } else {
+            rect
+        })
+    }
+
+    /// Freefall `clients/windows/src/uia.rs::read_subtree` parity:
+    /// skips offscreen items from the visible `MAX_NODES` budget while keeping focused/password elements
+    /// and preserving early offscreen nodes separately for safety gate & `named_press` ambiguity checks.
+    pub fn read_subtree<E: Cached>(
+        e: &E,
+        under_password: bool,
+        depth: usize,
+        view: Option<[i64; 4]>,
+        budget: &mut Budget,
+        read: &mut dyn FnMut(&E, bool) -> UiaElement,
+    ) -> Option<UiaElement> {
+        budget.seen += 1;
+        let first_read = budget.seen <= MAX_NODES;
+        let rect = e.rect();
+        let in_view = depth == 0 || e.is_offscreen() != Some(true) || shown(rect, view);
+        let listed = in_view || e.is_password() || e.has_focus();
+        if listed {
+            budget.kept += 1;
+        }
+        let mut children = Vec::new();
+        if depth < MAX_DEPTH && !budget.spent() {
+            let under = under_password || e.is_password();
+            let next_view = if in_view { narrow(view, rect) } else { view };
+            for c in e.children() {
+                if budget.spent() {
+                    break;
+                }
+                if let Some(child) = read_subtree(&c, under, depth + 1, next_view, budget, read) {
+                    children.push(child);
+                }
+            }
+        }
+        if !listed && !first_read && children.is_empty() {
+            return None;
+        }
+        let mut out = read(e, under_password);
+        out.offscreen = !listed;
+        out.first_read = first_read;
+        out.children = children;
+        Some(out)
+    }
+
+    pub fn is_menu_layer(e: &UiaElement) -> bool {
+        e.control_type == control::MENU
+            || e.class_name == "#32768"
+            || e.class_name.eq_ignore_ascii_case("Popup")
+            || e.class_name.eq_ignore_ascii_case("Flyout")
+            || e.class_name.contains("PopupHost")
     }
 
     pub const DIALOG_CLASS: &str = "#32770";
@@ -487,6 +621,8 @@ pub mod uia {
         pub class_name: String,
         pub is_dialog: bool,
         pub is_modal: bool,
+        pub offscreen: bool,
+        pub first_read: bool,
         pub children: Vec<UiaElement>,
     }
 
@@ -589,17 +725,18 @@ pub mod uia {
     ];
     const CONTENT: [&str; 2] = ["text", "image"];
 
-    /// Build Freefall-ordered numbered `AxElement` list from cached `UiaElement` roots.
-    /// Lists enabled controls first, then disabled controls, then text/images, each in reading order.
+    /// Build Freefall-ordered numbered `AxElement` list + offscreen list from cached `UiaElement` roots.
+    /// Lists open menu/dialog layer controls FIRST, then enabled controls, disabled controls, then text/images.
     /// Password fields are emitted by role (`"password"`) and rect only (zero name/value/children).
-    pub fn build_element_table(
+    pub fn build_element_table_full(
         roots: &[UiaElement],
         target: Option<TargetBinding>,
         start: &dyn Fn(u32) -> Option<u64>,
         frame: [u32; 2],
-    ) -> (Vec<AxElement>, bool) {
-        type Found<'a> = Vec<(u8, &'a UiaElement, Option<String>)>;
+    ) -> (Vec<AxElement>, Vec<AxElement>, bool) {
+        type Found<'a> = Vec<(u8, &'a UiaElement, Option<String>, Option<String>)>;
         let mut found: Found<'_> = Vec::new();
+        let mut offscreen_nodes: Vec<(&UiaElement, Option<String>, Option<String>)> = Vec::new();
 
         fn walk<'a>(
             e: &'a UiaElement,
@@ -607,7 +744,9 @@ pub mod uia {
             start: &dyn Fn(u32) -> Option<u64>,
             frame: [u32; 2],
             dialog: Option<&str>,
+            layer: Option<&str>,
             out: &mut Found<'a>,
+            off: &mut Vec<(&'a UiaElement, Option<String>, Option<String>)>,
         ) {
             if let Some(b) = target {
                 if e.process_id != b.pid || start(e.process_id) != Some(b.start_time) {
@@ -616,23 +755,43 @@ pub mod uia {
             }
             let (cx, cy) = (e.rect[0] + e.rect[2] / 2, e.rect[1] + e.rect[3] / 2);
             let inside = cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
+            let own_layer = if is_menu_layer(e) {
+                Some("menu")
+            } else if is_dialog(e) {
+                Some("dialog")
+            } else {
+                None
+            };
+            let cur_layer = own_layer.or(layer);
+
             if e.is_password {
-                if inside && e.rect[2] > 1 && e.rect[3] > 1 {
-                    out.push((if e.is_enabled { 0 } else { 1 }, e, None));
+                if !e.offscreen && inside && e.rect[2] > 1 && e.rect[3] > 1 {
+                    let g = if cur_layer.is_some() { 0 } else if e.is_enabled { 1 } else { 2 };
+                    out.push((g, e, None, cur_layer.map(str::to_string)));
+                } else if e.offscreen && e.first_read {
+                    off.push((e, None, cur_layer.map(str::to_string)));
                 }
                 return;
             }
             let r = role(e.control_type);
-            let group = if CONTROLS.contains(&r) {
-                Some(if e.is_enabled { 0 } else { 1 })
+            let base_group = if CONTROLS.contains(&r) {
+                Some(if e.is_enabled { 1u8 } else { 2u8 })
             } else if CONTENT.contains(&r) {
-                Some(2)
+                Some(3u8)
             } else {
                 None
             };
-            if let (Some(g), true) = (group, inside) {
-                if e.rect[2] > 1 && e.rect[3] > 1 {
-                    out.push((g, e, dialog.map(str::to_string)));
+            if let Some(bg) = base_group {
+                if !e.offscreen && inside && e.rect[2] > 1 && e.rect[3] > 1 {
+                    let g = if cur_layer.is_some() && bg <= 2 { 0 } else { bg };
+                    out.push((
+                        g,
+                        e,
+                        dialog.map(str::to_string),
+                        cur_layer.map(str::to_string),
+                    ));
+                } else if e.offscreen && e.first_read {
+                    off.push((e, dialog.map(str::to_string), cur_layer.map(str::to_string)));
                 }
             }
             let own_dlg = if is_dialog(e) {
@@ -643,50 +802,76 @@ pub mod uia {
             };
             let inner_dlg = own_dlg.as_deref().or(dialog);
             for c in &e.children {
-                walk(c, target, start, frame, inner_dlg, out);
+                walk(c, target, start, frame, inner_dlg, cur_layer, out, off);
             }
         }
 
         for r in roots {
-            walk(r, target, start, frame, None, &mut found);
+            walk(r, target, start, frame, None, None, &mut found, &mut offscreen_nodes);
         }
-        found.sort_by_key(|(g, e, _)| (*g, e.rect[1], e.rect[0]));
+        found.sort_by_key(|(g, e, _, _)| (*g, e.rect[1], e.rect[0]));
         let truncated = found.len() > MAX_ELEMENTS;
+        let to_ax_el = |n: Option<u32>,
+                        e: &UiaElement,
+                        dialog: Option<String>,
+                        transient: Option<String>,
+                        is_off: bool| {
+            if e.is_password {
+                AxElement {
+                    n,
+                    role: SECURE_ROLE.to_string(),
+                    focused: e.has_keyboard_focus.then_some(true),
+                    offscreen: is_off.then_some(true),
+                    transient,
+                    x: e.rect[0],
+                    y: e.rect[1],
+                    w: e.rect[2],
+                    h: e.rect[3],
+                    ..Default::default()
+                }
+            } else {
+                AxElement {
+                    n,
+                    role: role(e.control_type).to_string(),
+                    title: non_empty(&e.name),
+                    label: non_empty(&e.help_text),
+                    id: non_empty(&e.automation_id),
+                    value: e.value.clone(),
+                    enabled: (!e.is_enabled).then_some(false),
+                    focused: e.has_keyboard_focus.then_some(true),
+                    offscreen: is_off.then_some(true),
+                    pid: (e.process_id != 0).then_some(e.process_id as i32),
+                    dialog,
+                    transient,
+                    x: e.rect[0],
+                    y: e.rect[1],
+                    w: e.rect[2],
+                    h: e.rect[3],
+                    ..Default::default()
+                }
+            }
+        };
         let table = found
             .into_iter()
             .take(MAX_ELEMENTS)
             .enumerate()
-            .map(|(i, (_, e, dialog))| {
-                if e.is_password {
-                    AxElement {
-                        n: Some((i + 1) as u32),
-                        role: SECURE_ROLE.to_string(),
-                        x: e.rect[0],
-                        y: e.rect[1],
-                        w: e.rect[2],
-                        h: e.rect[3],
-                        ..Default::default()
-                    }
-                } else {
-                    AxElement {
-                        n: Some((i + 1) as u32),
-                        role: role(e.control_type).to_string(),
-                        title: non_empty(&e.name),
-                        label: non_empty(&e.help_text),
-                        id: non_empty(&e.automation_id),
-                        value: e.value.clone(),
-                        enabled: (!e.is_enabled).then_some(false),
-                        pid: (e.process_id != 0).then_some(e.process_id as i32),
-                        dialog,
-                        x: e.rect[0],
-                        y: e.rect[1],
-                        w: e.rect[2],
-                        h: e.rect[3],
-                        ..Default::default()
-                    }
-                }
-            })
+            .map(|(i, (_, e, dialog, layer))| to_ax_el(Some((i + 1) as u32), e, dialog, layer, false))
             .collect();
+        let offscreen = offscreen_nodes
+            .into_iter()
+            .take(MAX_ELEMENTS)
+            .map(|(e, dialog, layer)| to_ax_el(None, e, dialog, layer, true))
+            .collect();
+        (table, offscreen, truncated)
+    }
+
+    pub fn build_element_table(
+        roots: &[UiaElement],
+        target: Option<TargetBinding>,
+        start: &dyn Fn(u32) -> Option<u64>,
+        frame: [u32; 2],
+    ) -> (Vec<AxElement>, bool) {
+        let (table, _, truncated) = build_element_table_full(roots, target, start, frame);
         (table, truncated)
     }
 
@@ -1852,6 +2037,175 @@ pub mod hooks {
                 e.kind,
                 UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll
             )
+    }
+}
+
+// ============================================================================
+// launch (Freefall `clients/windows/src/launch.rs` parity)
+// ============================================================================
+
+pub mod launch {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use super::winlist::{exe_matches, RawWindow};
+    use crate::protocol::Mode;
+
+    pub const FOLDER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
+    pub const OPEN_WAIT: Duration = Duration::from_secs(12);
+    pub const OPEN_POLL: Duration = Duration::from_millis(250);
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Launch {
+        pub program: PathBuf,
+        pub args: Vec<String>,
+        pub shown: &'static str,
+        pub folder: bool,
+        pub also: &'static [&'static str],
+    }
+
+    pub fn launch_for(name: &str, windows_dir: &Path) -> Option<Launch> {
+        let stem = name
+            .trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let stem = stem.strip_suffix(".exe").unwrap_or(&stem);
+        let system = windows_dir.join("System32");
+        let make = |program: PathBuf, args: &[&str], shown, folder| Launch {
+            program,
+            args: args.iter().map(|a| (*a).to_string()).collect(),
+            shown,
+            folder,
+            also: &[],
+        };
+        match stem {
+            "notepad" | "记事本" => Some(make(system.join("notepad.exe"), &[], "Notepad", false)),
+            "calculatorapp" | "calculator" | "计算器" => Some(Launch {
+                also: &["win32calc"],
+                ..make(system.join("calc.exe"), &[], "Calculator", false)
+            }),
+            "systemsettings" | "settings" | "设置" => Some(make(
+                windows_dir.join("explorer.exe"),
+                &["ms-settings:"],
+                "Settings",
+                false,
+            )),
+            "explorer" | "文件资源管理器" => {
+                Some(make(windows_dir.join("explorer.exe"), &[], "File Explorer", true))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn folder_owner(raws: &[RawWindow], image: &dyn Fn(u32) -> Option<String>) -> Option<u32> {
+        raws.iter()
+            .find(|w| {
+                w.visible
+                    && !w.cloaked
+                    && FOLDER_CLASSES.contains(&w.class.as_str())
+                    && image(w.pid).is_some_and(|p| exe_matches(&p, "explorer"))
+            })
+            .map(|w| w.pid)
+    }
+
+    pub fn windows_dir(system_root: Option<OsString>) -> PathBuf {
+        let drive_path = |s: &str| {
+            let b = s.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+        };
+        system_root
+            .and_then(|s| s.into_string().ok())
+            .filter(|s| drive_path(s))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_or_open<T: PartialEq>(
+        name: &str,
+        mode: Mode,
+        windows_dir: &Path,
+        find: &mut dyn FnMut(&str) -> Result<T, String>,
+        folder: &mut dyn FnMut() -> Option<T>,
+        start: &mut dyn FnMut(&Launch) -> Result<(), String>,
+        wait: Duration,
+        poll: Duration,
+    ) -> Result<T, String> {
+        let launch = match mode {
+            Mode::Background | Mode::Drive => launch_for(name, windows_dir),
+            _ => None,
+        };
+        let Some(launch) = launch else {
+            return find(name);
+        };
+        let mut find_any = |target: &str| {
+            if launch.folder {
+                return folder().ok_or_else(|| "no File Explorer folder window".to_string());
+            }
+            let first = find(target);
+            if first.is_ok() {
+                return first;
+            }
+            launch
+                .also
+                .iter()
+                .map(|other| find(other))
+                .find(Result::is_ok)
+                .unwrap_or(first)
+        };
+        if let Ok(found) = find_any(name) {
+            return Ok(found);
+        }
+        start(&launch)
+            .map_err(|e| format!("{} 未打开且无法自动启动: {e}", launch.shown))?;
+        let deadline = Instant::now() + wait;
+        let mut last: Option<T> = None;
+        loop {
+            std::thread::sleep(poll);
+            let why = match find_any(name) {
+                Ok(now) => {
+                    if last.as_ref() == Some(&now) {
+                        return Ok(now);
+                    }
+                    last = Some(now);
+                    "窗口仍在初始化".to_string()
+                }
+                Err(e) => {
+                    last = None;
+                    e
+                }
+            };
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "已启动 {}，但在 {} 秒内未检测到其窗口：{why}",
+                    launch.shown,
+                    wait.as_secs()
+                ));
+            }
+        }
+    }
+
+    /// Start a Windows system app detached without leaking any API keys into its environment.
+    pub fn start_detached(launch: &Launch, windows_dir: &Path) -> Result<(), String> {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new(&launch.program);
+        cmd.args(&launch.args)
+            .current_dir(windows_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (key, _) in std::env::vars_os() {
+            let k = key.to_string_lossy().to_ascii_uppercase();
+            if k.ends_with("_API_KEY") || k.starts_with("FREEFALL_OWNER_") {
+                cmd.env_remove(&key);
+            }
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("{}: {e}", launch.program.display()))
     }
 }
 

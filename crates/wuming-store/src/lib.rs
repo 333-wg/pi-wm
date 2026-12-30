@@ -1,5 +1,11 @@
 mod crypto;
 mod extended;
+pub mod session_title;
+
+pub use session_title::{
+    extract_clean_prompt_excerpt, is_default_session_title, sanitize_ai_session_title,
+    suggest_fallback_session_title, DEFAULT_SESSION_TITLE,
+};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -110,6 +116,7 @@ impl Store {
             let _ = store.migrate_orphaned_sessions_to_model(&default_model.id);
         }
         let report = store.reconcile_interrupted_runs()?;
+        let _ = store.backfill_default_session_titles();
         Ok((store, report))
     }
 
@@ -702,11 +709,13 @@ impl Store {
         approval_policy: ApprovalPolicy,
     ) -> Result<SessionRecord, StoreError> {
         let now = Utc::now();
-        let title = title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("新会话")
-            .to_string();
+        let trimmed = title.map(str::trim).filter(|s| !s.is_empty());
+        let (title, title_source) = match trimmed {
+            Some(explicit) if !is_default_session_title(explicit) => {
+                (explicit.to_string(), "user")
+            }
+            _ => (DEFAULT_SESSION_TITLE.to_string(), "default"),
+        };
 
         let record = SessionRecord {
             id: format!("ses_{}", Uuid::new_v4().simple()),
@@ -733,14 +742,15 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO sessions (
-                id, workspace_id, title, model_profile_id,
+                id, workspace_id, title, title_source, model_profile_id,
                 sandbox_policy, approval_policy, revision, archived,
                 total_input_tokens, total_output_tokens, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, 0, 0, ?7, ?8)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, 0, ?8, ?9)",
             params![
                 record.id,
                 record.workspace_id,
                 record.title,
+                title_source,
                 record.model_profile_id,
                 record.sandbox_policy.as_str(),
                 record.approval_policy.as_str(),
@@ -872,16 +882,197 @@ impl Store {
         title: &str,
     ) -> Result<SessionRecord, StoreError> {
         let now = Utc::now().to_rfc3339();
+        let trimmed = title.trim();
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
-            "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
-            params![title.trim(), now, session_id],
+            "UPDATE sessions
+             SET title = ?1, title_source = 'user', revision = revision + 1, updated_at = ?2
+             WHERE id = ?3",
+            params![trimmed, now, session_id],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound(format!("session {session_id}")));
         }
         drop(conn);
         self.get_session(session_id)
+    }
+
+    pub fn get_session_title_source(&self, session_id: &str) -> Result<String, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COALESCE(title_source, 'default') FROM sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("session {session_id}")))
+    }
+
+    /// Atomically apply an automatic session title (`new_source` is `"fallback"` or `"ai"`).
+    /// Respects user-locked titles (`title_source == "user"`) and optional CAS check against
+    /// `expected_current_title` so stale background AI summaries never clobber a manual rename.
+    pub fn apply_auto_session_title(
+        &self,
+        session_id: &str,
+        new_title: &str,
+        new_source: &str,
+        expected_current_title: Option<&str>,
+        touch_updated_at: bool,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT title, COALESCE(title_source, 'default') FROM sessions WHERE id = ?1",
+                    params![session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((current_title, current_source)) = row else {
+                return Ok(None);
+            };
+            if current_source == "user" {
+                return Ok(None);
+            }
+            if new_source == "fallback" {
+                if current_source != "default" || !is_default_session_title(&current_title) {
+                    return Ok(None);
+                }
+            } else if new_source == "ai" {
+                if current_source == "ai" {
+                    return Ok(None);
+                }
+                if let Some(expected) = expected_current_title {
+                    if current_title != expected && !is_default_session_title(&current_title) {
+                        return Ok(None);
+                    }
+                } else if current_source == "default" && !is_default_session_title(&current_title) {
+                    return Ok(None);
+                }
+            }
+            if touch_updated_at {
+                let now = Utc::now().to_rfc3339();
+                conn.execute(
+                    "UPDATE sessions
+                     SET title = ?1, title_source = ?2, revision = revision + 1, updated_at = ?3
+                     WHERE id = ?4 AND COALESCE(title_source, 'default') = ?5 AND title = ?6",
+                    params![
+                        trimmed,
+                        new_source,
+                        now,
+                        session_id,
+                        current_source,
+                        current_title
+                    ],
+                )?
+            } else {
+                conn.execute(
+                    "UPDATE sessions
+                     SET title = ?1, title_source = ?2, revision = revision + 1
+                     WHERE id = ?3 AND COALESCE(title_source, 'default') = ?4 AND title = ?5",
+                    params![
+                        trimmed,
+                        new_source,
+                        session_id,
+                        current_source,
+                        current_title
+                    ],
+                )?
+            }
+        };
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.get_session(session_id)?))
+    }
+
+    /// Backfill legacy/default sessions (`"新会话"`, `"新对话"`, etc.) that already have user
+    /// messages, and normalize empty legacy `"新会话"` titles to `"新对话"`, without mutating
+    /// historical `updated_at` timestamps.
+    pub fn backfill_default_session_titles(&self) -> Result<usize, StoreError> {
+        let candidates: Vec<(String, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, title FROM sessions
+                 WHERE parent_session_id IS NULL
+                   AND COALESCE(title_source, 'default') = 'default'",
+            )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .filter_map(Result::ok)
+                .filter(|(_, title)| is_default_session_title(title))
+                .collect();
+            rows
+        };
+
+        let mut updated_count = 0usize;
+        for (session_id, current_title) in candidates {
+            let user_items: Vec<(String, Option<String>)> = {
+                let conn = self.conn.lock().unwrap();
+                let mut stmt = conn.prepare(
+                    "SELECT content, artifact_id FROM transcript_items
+                     WHERE session_id = ?1 AND role = 'user'
+                     ORDER BY seq ASC
+                     LIMIT 5",
+                )?;
+                let rows = stmt
+                    .query_map(params![session_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                    })?
+                    .filter_map(Result::ok)
+                    .collect();
+                rows
+            };
+
+            let mut derived: Option<String> = None;
+            for (content, artifact_ids_raw) in &user_items {
+                let mut attachment_names = Vec::new();
+                let mut image_count = 0usize;
+                if let Some(raw_ids) = artifact_ids_raw {
+                    for aid in raw_ids.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Ok(meta) = self.get_artifact_meta(aid) {
+                            if meta.mime_type.starts_with("image/") {
+                                image_count += 1;
+                            }
+                            attachment_names.push(meta.filename);
+                        } else {
+                            image_count += 1;
+                        }
+                    }
+                }
+                if let Some(suggested) =
+                    suggest_fallback_session_title(content, &attachment_names, image_count)
+                {
+                    derived = Some(suggested);
+                    break;
+                }
+            }
+
+            if let Some(suggested) = derived {
+                if self
+                    .apply_auto_session_title(&session_id, &suggested, "fallback", None, false)?
+                    .is_some()
+                {
+                    updated_count += 1;
+                }
+            } else if current_title.trim() != DEFAULT_SESSION_TITLE {
+                let conn = self.conn.lock().unwrap();
+                let changed = conn.execute(
+                    "UPDATE sessions
+                     SET title = ?1
+                     WHERE id = ?2 AND COALESCE(title_source, 'default') = 'default' AND title = ?3",
+                    params![DEFAULT_SESSION_TITLE, session_id, current_title],
+                )?;
+                if changed > 0 {
+                    updated_count += 1;
+                }
+            }
+        }
+        Ok(updated_count)
     }
 
     pub fn add_session_usage(
@@ -1810,5 +2001,137 @@ mod tests {
         let demo = reopened.get_default_model().unwrap();
         assert_eq!(demo.provider, ProviderKind::Demo);
         assert_eq!(after_svc_delete.model_profile_id, demo.id);
+    }
+
+    #[test]
+    fn auto_session_title_lock_and_legacy_backfill() {
+        let data_dir = tempdir().unwrap();
+        let ws_dir = tempdir().unwrap();
+
+        let (store, _) = Store::open(data_dir.path()).unwrap();
+        let ws = store.ensure_workspace(ws_dir.path(), Some("title-ws")).unwrap();
+        let demo = store.get_default_model().unwrap();
+
+        // 1. Creating with None or legacy placeholder normalizes to "新对话" with title_source='default'.
+        let s1 = store
+            .create_session(&ws.id, None, &demo.id, SandboxPolicy::WorkspaceWrite, ApprovalPolicy::OnRisk)
+            .unwrap();
+        assert_eq!(s1.title, DEFAULT_SESSION_TITLE);
+        assert_eq!(store.get_session_title_source(&s1.id).unwrap(), "default");
+
+        let s2 = store
+            .create_session(&ws.id, Some("新会话"), &demo.id, SandboxPolicy::WorkspaceWrite, ApprovalPolicy::OnRisk)
+            .unwrap();
+        assert_eq!(s2.title, DEFAULT_SESSION_TITLE);
+        assert_eq!(store.get_session_title_source(&s2.id).unwrap(), "default");
+
+        // 2. Stage-1 fallback + Stage-2 AI upgrade with CAS check.
+        let s1_fallback = store
+            .apply_auto_session_title(&s1.id, "优化侧边栏显示逻辑", "fallback", None, false)
+            .unwrap()
+            .expect("fallback title should apply");
+        assert_eq!(s1_fallback.title, "优化侧边栏显示逻辑");
+        assert_eq!(store.get_session_title_source(&s1.id).unwrap(), "fallback");
+
+        // Stale CAS expected title must NOT overwrite.
+        assert!(store
+            .apply_auto_session_title(&s1.id, "错误覆盖", "ai", Some("不匹配的旧标题"), false)
+            .unwrap()
+            .is_none());
+
+        // Matching CAS updates to AI title.
+        let s1_ai = store
+            .apply_auto_session_title(&s1.id, "优化侧边栏标题", "ai", Some("优化侧边栏显示逻辑"), false)
+            .unwrap()
+            .expect("AI title should apply");
+        assert_eq!(s1_ai.title, "优化侧边栏标题");
+        assert_eq!(store.get_session_title_source(&s1.id).unwrap(), "ai");
+
+        // Subsequent AI auto-updates must NOT overwrite an already AI-titled session.
+        assert!(store
+            .apply_auto_session_title(&s1.id, "再次覆盖", "ai", None, false)
+            .unwrap()
+            .is_none());
+
+        // 3. Manual rename permanently locks the session title.
+        let s2_fallback = store
+            .apply_auto_session_title(&s2.id, "临时标题", "fallback", None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s2_fallback.title, "临时标题");
+        let s2_manual = store.rename_session(&s2.id, "我的自定义标题").unwrap();
+        assert_eq!(s2_manual.title, "我的自定义标题");
+        assert_eq!(store.get_session_title_source(&s2.id).unwrap(), "user");
+        assert!(store
+            .apply_auto_session_title(&s2.id, "AI想覆盖的标题", "ai", Some("临时标题"), false)
+            .unwrap()
+            .is_none());
+        assert_eq!(store.get_session(&s2.id).unwrap().title, "我的自定义标题");
+
+        // 4. Legacy backfill on Store::open repairs old "新会话" chats without touching updated_at,
+        // and preserves custom titles from pre-migration rows (title_source='default' + custom title).
+        let legacy_with_msg = store
+            .create_session(&ws.id, None, &demo.id, SandboxPolicy::WorkspaceWrite, ApprovalPolicy::OnRisk)
+            .unwrap();
+        let legacy_empty = store
+            .create_session(&ws.id, None, &demo.id, SandboxPolicy::WorkspaceWrite, ApprovalPolicy::OnRisk)
+            .unwrap();
+        let legacy_custom = store
+            .create_session(&ws.id, Some("老版本手动改过的标题"), &demo.id, SandboxPolicy::WorkspaceWrite, ApprovalPolicy::OnRisk)
+            .unwrap();
+
+        let orig_msg_updated = legacy_with_msg.updated_at;
+        let orig_empty_updated = legacy_empty.updated_at;
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sessions SET title = '新会话', title_source = 'default' WHERE id IN (?1, ?2)",
+                params![legacy_with_msg.id, legacy_empty.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET title_source = 'default' WHERE id = ?1",
+                params![legacy_custom.id],
+            )
+            .unwrap();
+        }
+        store
+            .append_transcript_item(NewTranscriptItem {
+                session_id: legacy_with_msg.id.clone(),
+                run_id: None,
+                role: TranscriptRole::User,
+                content: "帮我排查 Windows 安装包更新失败的问题".into(),
+                prompt_context: None,
+                reasoning: None,
+                reasoning_signature: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+                tool_name: None,
+                is_error: false,
+                artifact_id: None,
+            })
+            .unwrap();
+        // Reset updated_at to verify backfill does not alter timestamps.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+                params![orig_msg_updated.to_rfc3339(), legacy_with_msg.id],
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let (reopened, _) = Store::open(data_dir.path()).unwrap();
+        let backfilled = reopened.get_session(&legacy_with_msg.id).unwrap();
+        assert_eq!(backfilled.title, "帮我排查 Windows 安装包更新失败的问题");
+        assert_eq!(backfilled.updated_at, orig_msg_updated);
+
+        let normalized_empty = reopened.get_session(&legacy_empty.id).unwrap();
+        assert_eq!(normalized_empty.title, DEFAULT_SESSION_TITLE);
+        assert_eq!(normalized_empty.updated_at, orig_empty_updated);
+
+        let preserved_custom = reopened.get_session(&legacy_custom.id).unwrap();
+        assert_eq!(preserved_custom.title, "老版本手动改过的标题");
     }
 }

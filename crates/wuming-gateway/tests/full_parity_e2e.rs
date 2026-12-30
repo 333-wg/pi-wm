@@ -499,6 +499,28 @@ async fn full_feature_parity_e2e_covers_every_module() {
     assert!(saw_immediate_user, "user message must appear immediately on phase=turn");
     assert!(saw_image_block.load(Ordering::SeqCst), "mock LLM must receive base64 image block");
     assert!(last_snap.to_string().contains("全功能端到端验证成功"));
+    let user_item = last_snap["transcript"]
+        .as_array()
+        .expect("transcript array")
+        .iter()
+        .find(|item| item["type"] == "user")
+        .expect("user transcript item");
+    let user_parts = user_item["content"].as_array().expect("user content parts");
+    assert_eq!(user_parts.len(), 2, "user message should have text + image artifact parts");
+    assert_eq!(user_parts[0]["type"], "text");
+    assert_eq!(user_parts[0]["text"], "看看这张图片");
+    assert!(
+        !user_parts[0]["text"].as_str().unwrap_or("").contains("[图片附件:"),
+        "user text must not include legacy placeholder text"
+    );
+    assert_eq!(user_parts[1]["type"], "artifact");
+    assert_eq!(user_parts[1]["artifact"]["id"], img_id);
+    assert_eq!(user_parts[1]["artifact"]["name"], "pixel.png");
+    assert_eq!(user_parts[1]["artifact"]["mimeType"], "image/png");
+    assert!(
+        user_parts[1]["artifact"]["size"].as_u64().unwrap_or(0) > 0,
+        "artifact ref should expose byte size"
+    );
 
     // Compact + Memory search + Rename + Search + Fork
     let _ = ws_rpc(&mut ws, "s3", json!({ "type": "session.compact", "sessionId": sid })).await;

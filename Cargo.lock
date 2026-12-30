@@ -5293,7 +5293,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-ai"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5316,7 +5316,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5338,7 +5338,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-context"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "dunce",
@@ -5353,18 +5353,24 @@ dependencies = [
 
 [[package]]
 name = "wuming-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
+ "chrono",
+ "futures",
+ "hex",
  "image",
  "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "objc2-web-kit",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tao",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -5380,7 +5386,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-eval"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -5396,7 +5402,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-gateway"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5436,7 +5442,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "hex",
@@ -5453,7 +5459,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-orchestrator"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5479,7 +5485,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-pi-dive"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5505,7 +5511,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "serde",
@@ -5514,7 +5520,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-sandbox"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5541,7 +5547,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-skills"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5553,7 +5559,7 @@ dependencies = [
 
 [[package]]
 name = "wuming-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

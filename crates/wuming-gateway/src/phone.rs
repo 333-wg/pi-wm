@@ -198,6 +198,7 @@ pub fn phone_command_allowed(cmd_type: &str, workbench: bool) -> bool {
                 | "session.archive"
                 | "session.model.set"
                 | "session.thinking.set"
+                | "model.custom.test"
                 | "skill.list"
         )
     {
@@ -217,6 +218,11 @@ pub fn phone_command_allowed(cmd_type: &str, workbench: bool) -> bool {
             | "session.run.list"
             | "team.list"
             | "team.get"
+            | "team.pause"
+            | "team.resume"
+            | "team.stop"
+            | "team.review"
+            | "team.continue"
     )
 }
 
@@ -1353,6 +1359,7 @@ async fn phone_http_handler(
                                             "id": meta.id,
                                             "name": meta.filename,
                                             "mimeType": meta.mime_type,
+                                            "size": meta.size_bytes,
                                             "sizeBytes": meta.size_bytes,
                                             "sha256": meta.sha256,
                                             "kind": kind,

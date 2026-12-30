@@ -255,8 +255,104 @@ fn windows_deny_patterns() -> &'static [(Regex, &'static str)] {
                 Regex::new(r"(?i)\b(certutil|bitsadmin)\b[^\n]*(-urlcache|/transfer)").unwrap(),
                 "suspicious Windows living-off-the-land download",
             ),
+            (
+                Regex::new(r"(?i)\b(curl|wget|Invoke-WebRequest|iwr|irm)\b[^\n]*(-o|--output|-OutFile)\s+([^\s;|&]+)[^\n]*(&&|;|\n)[^\n]*(powershell|pwsh|cmd|bash|sh|\./)").unwrap(),
+                "download-and-execute script chain",
+            ),
         ]
     })
+}
+
+/// Freefall `brain/start_launch.py` parity: detect a Windows Start-menu launch sequence
+/// (`press win`, optional short wait, `type "<name>"`, optional short wait, `press return`)
+/// so confirmations ask once UP FRONT before `press win` instead of closing Start Search mid-sequence!
+pub fn planned_start_launch_text(cmd: &Command, following: &[Command]) -> Option<String> {
+    if cmd.verb != "press" {
+        return None;
+    }
+    let ks: Vec<String> = cmd
+        .keys_arg()
+        .into_iter()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    if ks.len() != 1 || !matches!(ks[0].as_str(), "cmd" | "win") {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < following.len()
+        && following[i].verb == "wait"
+        && (0..=3000).contains(&following[i].int("ms"))
+    {
+        i += 1;
+    }
+    let typed_cmd = following.get(i)?;
+    if typed_cmd.verb != "type" {
+        return None;
+    }
+    let text = typed_cmd.str_arg("text")?.trim();
+    if text.is_empty() || text.chars().count() > 60 || text.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    i += 1;
+    while i < following.len()
+        && following[i].verb == "wait"
+        && (0..=3000).contains(&following[i].int("ms"))
+    {
+        i += 1;
+    }
+    let ret_cmd = following.get(i)?;
+    if ret_cmd.verb != "press" {
+        return None;
+    }
+    let ret_keys = ret_cmd.keys_arg();
+    if ret_keys.len() == 1 && matches!(ret_keys[0].as_str(), "return" | "enter") {
+        Some(text.to_string())
+    } else {
+        None
+    }
+}
+
+/// Freefall `brain/first_press.py` parity: guess the single most likely pressable element in `table`
+/// matching `task` words (for speculative prefetch or fast guidance).
+pub fn guess_first_press(task: &str, table: &crate::elements::ElementTable) -> Option<u32> {
+    use std::collections::BTreeSet;
+    const STOP: &[&str] = &[
+        "a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "my", "this", "that", "it",
+        "is", "be",
+    ];
+    let tokenize = |s: &str| -> BTreeSet<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty() && !STOP.contains(w))
+            .map(ToString::to_string)
+            .collect()
+    };
+    let said = tokenize(task);
+    if said.is_empty() {
+        return None;
+    }
+    let mut scored: Vec<(usize, u32)> = Vec::new();
+    for (&n, el) in &table.elements {
+        if el.enabled == Some(false) || el.is_password() {
+            continue;
+        }
+        let Some(name) = el.display_name() else {
+            continue;
+        };
+        let overlap = said.intersection(&tokenize(name)).count();
+        if overlap > 0 {
+            scored.push((overlap, n));
+        }
+        if scored.len() >= 24 {
+            break;
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    if scored.is_empty() || (scored.len() > 1 && scored[0].0 == scored[1].0) {
+        None
+    } else {
+        Some(scored[0].1)
+    }
 }
 
 /// Hard-deny check on typed text (both raw and de-obfuscated forms).
@@ -644,6 +740,124 @@ pub enum PointerTolerance {
     Assistive,
 }
 
+/// Freefall `safety/system_items.py` + `safety/permission_prompts.py` parity:
+/// Guard against accidentally triggering OS power/session actions (Shut Down, Restart, Log Out,
+/// Lock Screen, Sleep, Force Quit) or answering OS permission/UAC prompts unless the user's OWN
+/// task text explicitly requested that action.
+pub fn check_system_or_permission(
+    front_app: Option<&str>,
+    target_el: Option<&AxElement>,
+    user_task: &str,
+) -> Option<SafetyVerdict> {
+    let app_low = front_app
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(".exe")
+        .to_string();
+    let task_low = user_task.to_lowercase();
+
+    // 1. OS Permission / UAC prompt hosts (consent.exe, UserNotificationCenter, CoreServicesUIAgent, polkit)
+    const PROMPT_HOSTS: &[&str] = &[
+        "consent",
+        "usernotificationcenter",
+        "coreservicesuiagent",
+        "universalaccessauthwarn",
+        "xdg-desktop-portal",
+        "polkit",
+        "gcr-prompter",
+    ];
+    if PROMPT_HOSTS.iter().any(|h| !app_low.is_empty() && app_low.contains(h)) {
+        let asks_perm = [
+            "permission", "allow access", "grant access", "uac", "权限", "允许访问", "授权",
+        ]
+        .iter()
+        .any(|k| task_low.contains(k));
+        if !asks_perm {
+            return Some(SafetyVerdict::deny(
+                "system permission/UAC prompt must be answered directly by the user",
+            ));
+        }
+        return Some(SafetyVerdict::confirm(
+            "系统权限/UAC 弹窗需要用户确认",
+            0.95,
+            true,
+        ));
+    }
+
+    // 2. OS System Session / Power items in system shells (Start menu, Explorer, Apple menu, Dock)
+    let is_system_shell = [
+        "startmenuexperiencehost",
+        "shellexperiencehost",
+        "explorer",
+        "lockapp",
+        "logonui",
+        "windowserver",
+        "loginwindow",
+        "dock",
+        "controlcenter",
+    ]
+    .iter()
+    .any(|s| !app_low.is_empty() && app_low.contains(s));
+
+    if is_system_shell {
+        if let Some(el) = target_el {
+            let role_low = el.role.to_ascii_lowercase();
+            if !matches!(role_low.as_str(), "field" | "textfield" | "text" | "statictext" | "cell") {
+                let title_low = el
+                    .display_name()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(['.', '…'])
+                    .to_lowercase();
+                let power_kind: Option<(&str, &[&str])> = if matches!(
+                    title_low.as_str(),
+                    "shut down" | "shutdown" | "power off" | "关机" | "关闭计算机" | "關機"
+                ) {
+                    Some(("shut down", &["shut down", "shutdown", "power off", "关机", "關機"]))
+                } else if matches!(
+                    title_low.as_str(),
+                    "restart" | "reboot" | "重启" | "重新启动" | "重新啟動"
+                ) {
+                    Some(("restart", &["restart", "reboot", "重启", "重新启动", "重新啟動"]))
+                } else if matches!(
+                    title_low.as_str(),
+                    "sign out" | "log out" | "log off" | "注销" | "退出登录" | "登出"
+                ) {
+                    Some(("log out", &["sign out", "log out", "log off", "注销", "退出登录", "登出"]))
+                } else if matches!(
+                    title_low.as_str(),
+                    "lock" | "lock screen" | "锁定" | "锁屏" | "锁定屏幕"
+                ) {
+                    Some(("lock", &["lock", "锁屏", "锁定"]))
+                } else if matches!(
+                    title_low.as_str(),
+                    "sleep" | "hibernate" | "睡眠" | "休眠" | "待机"
+                ) {
+                    Some(("sleep", &["sleep", "hibernate", "睡眠", "休眠", "待机"]))
+                } else {
+                    None
+                };
+
+                if let Some((action, task_keywords)) = power_kind {
+                    if task_keywords.iter().any(|k| task_low.contains(k)) {
+                        return Some(SafetyVerdict::confirm(
+                            format!("系统电源/会话操作（{action}）需要你的确认"),
+                            0.95,
+                            true,
+                        ));
+                    }
+                    return Some(SafetyVerdict::deny(format!(
+                        "refused system power/session control '{title_low}' ({action}) because the user's request did not ask for it"
+                    )));
+                }
+            }
+        }
+    }
+
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct InputArbiter {
     pub kill: KillSwitch,
@@ -796,5 +1010,32 @@ mod tests {
             arb.observe(UserEvent { kind: UserEventKind::KeyDown { escape: false }, tag: 0, t: 2.2 }, true),
             ArbiterDecision::Interrupt
         );
+    }
+
+    #[test]
+    fn blocks_unrequested_system_power_items_and_uac_prompts() {
+        let shutdown = AxElement {
+            role: "menuitem".into(),
+            title: Some("关机".into()),
+            ..Default::default()
+        };
+        let denied = check_system_or_permission(
+            Some("StartMenuExperienceHost.exe"),
+            Some(&shutdown),
+            "打开记事本",
+        )
+        .unwrap();
+        assert_eq!(denied.action, SafetyAction::Deny);
+
+        let asked = check_system_or_permission(
+            Some("StartMenuExperienceHost.exe"),
+            Some(&shutdown),
+            "帮我关机",
+        )
+        .unwrap();
+        assert_eq!(asked.action, SafetyAction::Confirm);
+
+        let uac = check_system_or_permission(Some("consent.exe"), None, "打开微信").unwrap();
+        assert_eq!(uac.action, SafetyAction::Deny);
     }
 }

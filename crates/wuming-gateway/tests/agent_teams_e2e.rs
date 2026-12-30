@@ -456,22 +456,44 @@ async fn agent_teams_full_lifecycle_slash_launch_tools_manual_models_and_replay(
     )
     .await;
 
-    let mut completed_team = Value::Null;
+    let mut review_team = Value::Null;
     let mut last_team_state = Value::Null;
     for i in 0..80 {
         let res = ws_rpc(&mut ws, &format!("poll_t1_{i}"), json!({ "type": "team.get", "teamId": team_id })).await;
         last_team_state = res["team"].clone();
-        if res["team"]["status"] == "completed" {
-            completed_team = res["team"].clone();
+        if res["team"]["status"] == "awaiting_review" {
+            review_team = res["team"].clone();
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(
+        review_team["status"],
+        "awaiting_review",
+        "team must enter awaiting_review after TeamFinish; last state: {}",
+        serde_json::to_string_pretty(&last_team_state).unwrap()
+    );
+    assert_eq!(
+        review_team["result"],
+        "3D 城市页面 city.html 已交付并通过验收。"
+    );
+
+    // User approves deliverables -> completed
+    let approved_res = ws_rpc(
+        &mut ws,
+        "approve_t1",
+        json!({
+            "type": "team.review",
+            "teamId": team_id,
+            "decision": "approve"
+        }),
+    )
+    .await;
+    let completed_team = approved_res["team"].clone();
+    assert_eq!(
         completed_team["status"],
         "completed",
-        "team must finish end-to-end; last state: {}",
-        serde_json::to_string_pretty(&last_team_state).unwrap()
+        "team must complete after user review approval"
     );
     assert_eq!(
         completed_team["result"],

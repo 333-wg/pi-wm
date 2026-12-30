@@ -11,9 +11,10 @@ use uuid::Uuid;
 use wuming_ai::AiToolDefinition;
 use wuming_protocol::{
     is_official_provider, model_provider_label, AgentTemplate, AgentTemplateTools, ModelProfile,
-    ModelRef, PersistentAgentTeam, PersistentTeamMember, PersistentTeamMessage, PersistentTeamTask,
-    PersistentTeamSummary, ProviderKind, RunRecord, RunStatus, SessionEvent, TeamModelPolicy,
-    TeamStartupState, ThinkingLevel, TranscriptRole,
+    ModelRef, PersistentAgentTeam, PersistentTeamApproval, PersistentTeamMember,
+    PersistentTeamMemberActivity, PersistentTeamMessage, PersistentTeamSummary, PersistentTeamTask,
+    ProviderKind, RunRecord, RunStatus, SessionEvent, TeamModelPolicy, TeamStartupState,
+    ThinkingLevel, TranscriptRole,
 };
 use wuming_store::{NewTranscriptItem, StoreError};
 
@@ -47,6 +48,7 @@ const RESTRICTED_BYPASS_TOOLS: &[&str] = &[
 #[derive(Clone)]
 pub(crate) struct TeamRuntimeState {
     running_members: Arc<Mutex<HashSet<String>>>,
+    session_activities: Arc<Mutex<HashMap<String, PersistentTeamMemberActivity>>>,
     scheduler_started: Arc<AtomicBool>,
     scheduler_notify: Arc<Notify>,
     scheduler_shutdown: CancellationToken,
@@ -56,11 +58,202 @@ impl Default for TeamRuntimeState {
     fn default() -> Self {
         Self {
             running_members: Arc::new(Mutex::new(HashSet::new())),
+            session_activities: Arc::new(Mutex::new(HashMap::new())),
             scheduler_started: Arc::new(AtomicBool::new(false)),
             scheduler_notify: Arc::new(Notify::new()),
             scheduler_shutdown: CancellationToken::new(),
         }
     }
+}
+
+impl TeamRuntimeState {
+    pub(crate) fn set_activity(
+        &self,
+        session_id: &str,
+        kind: &str,
+        label: impl Into<String>,
+        detail: Option<String>,
+        tool_name: Option<String>,
+        throttle_ms: Option<i64>,
+    ) {
+        let now = Utc::now().timestamp_millis();
+        if let Ok(mut guard) = self.session_activities.lock() {
+            if let Some(ms) = throttle_ms {
+                if let Some(prev) = guard.get(session_id) {
+                    if prev.kind == kind && now - prev.updated_at < ms {
+                        return;
+                    }
+                }
+            }
+            guard.insert(
+                session_id.to_string(),
+                PersistentTeamMemberActivity {
+                    kind: kind.to_string(),
+                    label: label.into(),
+                    detail,
+                    tool_name,
+                    updated_at: now,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn set_tool_activity(&self, session_id: &str, tool_name: &str, arguments: &Value) {
+        let (label, detail) = summarize_tool_activity_rust(tool_name, arguments);
+        self.set_activity(
+            session_id,
+            "tool",
+            label,
+            detail,
+            Some(tool_name.to_string()),
+            None,
+        );
+    }
+
+    pub(crate) fn get_activity(&self, session_id: &str) -> Option<PersistentTeamMemberActivity> {
+        self.session_activities
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(session_id).cloned())
+    }
+
+    pub(crate) fn clear_activity(&self, session_id: &str) {
+        if let Ok(mut guard) = self.session_activities.lock() {
+            guard.remove(session_id);
+        }
+    }
+}
+
+fn short_path_label(raw: &str) -> String {
+    let cleaned = raw.trim().replace('\\', "/");
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = cleaned.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() > 2 {
+        format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        cleaned
+    }
+}
+
+fn summarize_tool_activity_rust(tool_name: &str, arguments: &Value) -> (String, Option<String>) {
+    let name = tool_name.trim();
+    let lower = name.to_ascii_lowercase();
+    let target_path = arguments
+        .get("path")
+        .or_else(|| arguments.get("file_path"))
+        .or_else(|| arguments.get("filePath"))
+        .or_else(|| arguments.get("target"))
+        .or_else(|| arguments.get("target_file"))
+        .or_else(|| arguments.get("directory"))
+        .and_then(Value::as_str)
+        .map(short_path_label)
+        .filter(|s| !s.is_empty());
+    let query = arguments
+        .get("pattern")
+        .or_else(|| arguments.get("query"))
+        .or_else(|| arguments.get("search"))
+        .and_then(Value::as_str)
+        .map(|s| truncate_chars(s.trim(), 60))
+        .filter(|s| !s.is_empty());
+    let cmd = arguments
+        .get("command")
+        .or_else(|| arguments.get("cmd"))
+        .or_else(|| arguments.get("script"))
+        .and_then(Value::as_str)
+        .map(|s| {
+            let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            truncate_chars(&compact, 60)
+        })
+        .filter(|s| !s.is_empty());
+
+    match lower.as_str() {
+        "agent" => {
+            let who = arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return (
+                who.map(|w| format!("正在组建成员：{w}"))
+                    .unwrap_or_else(|| "正在组建团队成员".into()),
+                None,
+            );
+        }
+        "taskcreate" => {
+            let title = arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|s| truncate_chars(s.trim(), 48))
+                .filter(|s| !s.is_empty());
+            return (
+                title
+                    .map(|t| format!("正在创建任务：{t}"))
+                    .unwrap_or_else(|| "正在拆解并创建任务".into()),
+                None,
+            );
+        }
+        "taskupdate" => return ("正在更新任务状态与分工".into(), None),
+        "tasklist" | "taskget" => return ("正在查看团队任务板".into(), None),
+        "sendmessage" => return ("正在与团队成员沟通同步".into(), None),
+        "teamfinish" => return ("正在汇总最终成果并提交验收".into(), None),
+        "agenttemplates" => return ("正在查看可用角色模板".into(), None),
+        "update_plan" => return ("正在更新执行步骤计划".into(), None),
+        _ => {}
+    }
+
+    if lower.contains("read")
+        || lower.contains("view")
+        || lower.contains("list_dir")
+        || lower == "ls"
+        || lower.contains("inspect")
+    {
+        return match target_path {
+            Some(p) => (format!("正在查看 {p}"), Some(p)),
+            None => ("正在查看项目文件".into(), None),
+        };
+    }
+    if lower.contains("edit")
+        || lower.contains("write")
+        || lower.contains("patch")
+        || lower.contains("replace")
+        || lower.contains("modify")
+    {
+        return match target_path {
+            Some(p) => (format!("正在修改 {p}"), Some(p)),
+            None => ("正在编写修改文件".into(), None),
+        };
+    }
+    if (lower.contains("grep")
+        || lower.contains("find")
+        || lower.contains("glob")
+        || lower.contains("search"))
+        && !lower.contains("web")
+    {
+        return match query {
+            Some(q) => (format!("正在搜索「{q}」"), Some(q)),
+            None => ("正在搜索项目代码".into(), None),
+        };
+    }
+    if lower.contains("bash")
+        || lower.contains("exec")
+        || lower.contains("shell")
+        || lower.contains("terminal")
+        || lower.contains("command")
+    {
+        return match cmd {
+            Some(c) => (format!("正在运行：{c}"), Some(c)),
+            None => ("正在执行终端命令".into(), None),
+        };
+    }
+    if lower.contains("web") || lower.contains("fetch") || lower.contains("browser") {
+        return match query {
+            Some(q) => (format!("正在查阅资料：{q}"), Some(q)),
+            None => ("正在查阅网页资料".into(), None),
+        };
+    }
+    (format!("正在执行 {name}"), None)
 }
 
 struct RunningMemberGuard {
@@ -649,7 +842,7 @@ pub fn team_tool_definitions() -> Vec<AiToolDefinition> {
         },
         AiToolDefinition {
             name: "TeamFinish".into(),
-            description: "Lead acceptance: complete a team only after every task is completed, teammates are idle, and pending mail has been delivered. Inspect and integrate actual outputs and run appropriate checks first. Supply the final result with concrete acceptance evidence. This stops automatic task claims and mailbox wakeups.".into(),
+            description: "Lead acceptance submission: submit team deliverables for user acceptance only after every task is completed, teammates are idle, and pending mail has been delivered. Inspect and integrate actual outputs and run appropriate checks first. Supply the final result with concrete acceptance evidence. The team enters awaiting_review so the user can approve or request revisions.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -914,10 +1107,10 @@ impl Orchestrator {
             })
             .collect();
         summaries.sort_by(|a, b| {
-            let a_run = if a.status == "running" { 1u8 } else { 0u8 };
-            let b_run = if b.status == "running" { 1u8 } else { 0u8 };
-            b_run
-                .cmp(&a_run)
+            let a_active = matches!(a.status.as_str(), "running" | "awaiting_review" | "paused") as u8;
+            let b_active = matches!(b.status.as_str(), "running" | "awaiting_review" | "paused") as u8;
+            b_active
+                .cmp(&a_active)
                 .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| a.id.cmp(&b.id))
         });
@@ -945,8 +1138,15 @@ impl Orchestrator {
             .as_ref()
             .map(|p| p.awaiting_configuration)
             .unwrap_or(false);
+        let team_ws = team.workspace_id.clone().unwrap_or_default();
         for member in &mut team.members {
+            member.activity = None;
+            member.pending_approvals = None;
+            let mut member_ws = team_ws.clone();
             if let Ok(sess) = self.store.get_session(&member.session_id) {
+                if member_ws.is_empty() {
+                    member_ws = sess.workspace_id.clone();
+                }
                 member.cost_usd = sess.spent_usd;
                 member.total_tokens = sess.total_input_tokens
                     + sess.total_output_tokens
@@ -957,22 +1157,73 @@ impl Orchestrator {
                 }
                 member.thinking_level = Some(sess.thinking_level.as_str().to_string());
             }
-            if team.status != "running" {
+            if team.status == "completed" || team.status == "stopped" {
                 member.state = "stopped".to_string();
+                self.team_runtime.clear_activity(&member.session_id);
                 continue;
             }
             if member.state == "awaiting_model" || awaiting_cfg {
                 continue;
             }
-            let has_approval = !self
+            let raw_approvals = self
                 .store
                 .list_pending_approvals(&member.session_id)
-                .unwrap_or_default()
-                .is_empty();
-            if has_approval {
+                .unwrap_or_default();
+            if !raw_approvals.is_empty() {
                 member.state = "awaiting_approval".to_string();
+                let approvals: Vec<PersistentTeamApproval> = raw_approvals
+                    .iter()
+                    .map(|a| {
+                        let ts = a.created_at.timestamp_millis();
+                        let is_pi_dive = a.tool_name.starts_with("pi_dive")
+                            || a.tool_name.starts_with("desktop_");
+                        let capabilities = if is_pi_dive {
+                            vec![json!({ "type": "pi.dive", "action": a.tool_name })]
+                        } else {
+                            vec![json!({ "type": "process.exec", "executable": a.tool_name, "args": [] })]
+                        };
+                        PersistentTeamApproval {
+                            id: a.id.clone(),
+                            session_id: a.session_id.clone(),
+                            workspace_id: member_ws.clone(),
+                            tool_call_id: a.id.clone(),
+                            risk: "medium".to_string(),
+                            summary: a.summary.clone(),
+                            capabilities,
+                            status: a.status.as_str().to_string(),
+                            created_at: ts,
+                            expires_at: ts + 300_000,
+                            decided_at: None,
+                            decided_by: None,
+                        }
+                    })
+                    .collect();
+                if let Some(first) = approvals.first() {
+                    member.activity = Some(PersistentTeamMemberActivity {
+                        kind: "approval".to_string(),
+                        label: format!("等待你确认：{}", truncate_chars(&first.summary, 90)),
+                        detail: Some(truncate_chars(&first.summary, 400)),
+                        tool_name: None,
+                        updated_at: first.created_at,
+                    });
+                }
+                member.pending_approvals = Some(approvals);
             } else if self.is_session_active(&member.session_id) {
                 member.state = "working".to_string();
+                member.activity = self
+                    .team_runtime
+                    .get_activity(&member.session_id)
+                    .or_else(|| {
+                        Some(PersistentTeamMemberActivity {
+                            kind: "thinking".to_string(),
+                            label: "正在思考推进".to_string(),
+                            detail: None,
+                            tool_name: None,
+                            updated_at: Utc::now().timestamp_millis(),
+                        })
+                    });
+            } else {
+                self.team_runtime.clear_activity(&member.session_id);
             }
         }
     }
@@ -990,9 +1241,10 @@ impl Orchestrator {
         Some((team, member))
     }
 
-    fn require_actor(
+    fn require_actor_with_policy(
         &self,
         session_id: &str,
+        allow_paused: bool,
     ) -> Result<(PersistentAgentTeam, PersistentTeamMember), OrchestratorError> {
         let team = self
             .team_get(session_id, None)?
@@ -1003,7 +1255,7 @@ impl Orchestrator {
             .find(|m| m.session_id == session_id)
             .cloned()
             .ok_or_else(|| conflict("Team tools require an authenticated member execution session"))?;
-        if team.status != "running" {
+        if team.status != "running" && !(allow_paused && team.status == "paused") {
             return Err(conflict("Team is no longer running"));
         }
         if team
@@ -1022,15 +1274,30 @@ impl Orchestrator {
         Ok((team, member))
     }
 
-    fn require_lead(
+    fn require_actor(
         &self,
         session_id: &str,
     ) -> Result<(PersistentAgentTeam, PersistentTeamMember), OrchestratorError> {
-        let (team, member) = self.require_actor(session_id)?;
+        self.require_actor_with_policy(session_id, false)
+    }
+
+    fn require_lead_with_policy(
+        &self,
+        session_id: &str,
+        allow_paused: bool,
+    ) -> Result<(PersistentAgentTeam, PersistentTeamMember), OrchestratorError> {
+        let (team, member) = self.require_actor_with_policy(session_id, allow_paused)?;
         if !member.lead {
             return Err(conflict("Only the team lead can perform this action"));
         }
         Ok((team, member))
+    }
+
+    fn require_lead(
+        &self,
+        session_id: &str,
+    ) -> Result<(PersistentAgentTeam, PersistentTeamMember), OrchestratorError> {
+        self.require_lead_with_policy(session_id, false)
     }
 
     // ---- Team Mutations ----
@@ -1115,6 +1382,8 @@ impl Orchestrator {
             error: None,
             cost_usd: 0.0,
             total_tokens: 0,
+            activity: None,
+            pending_approvals: None,
         };
 
         let mut team = PersistentAgentTeam {
@@ -1131,6 +1400,9 @@ impl Orchestrator {
             updated_at: now,
             members: vec![lead],
             ended_at: None,
+            paused_at: None,
+            review_requested_at: None,
+            review_feedback: None,
             tasks: vec![],
             messages: vec![],
             model_policy: if prepare_models {
@@ -1319,6 +1591,8 @@ impl Orchestrator {
                     error: None,
                     cost_usd: 0.0,
                     total_tokens: 0,
+                    activity: None,
+                    pending_approvals: None,
                 };
                 current.members.push(member.clone());
 
@@ -1604,7 +1878,7 @@ impl Orchestrator {
         summary: Option<&str>,
     ) -> Result<Vec<String>, OrchestratorError> {
         let (team, actor) = if from_user {
-            self.require_lead(session_id)?
+            self.require_lead_with_policy(session_id, true)?
         } else {
             self.require_actor(session_id)?
         };
@@ -1730,16 +2004,323 @@ impl Orchestrator {
                 if current.messages.iter().any(|m| m.delivery == "pending") {
                     return Err(store_conflict("Read pending team messages before acceptance"));
                 }
+                let now = Utc::now().timestamp_millis();
                 current.result = Some(result_text.clone());
-                current.status = "completed".to_string();
-                current.ended_at = Some(Utc::now().timestamp_millis());
+                current.status = "awaiting_review".to_string();
+                current.review_requested_at = Some(now);
+                current.ended_at = None;
+                current.paused_at = None;
                 for m in &mut current.members {
-                    m.state = "stopped".to_string();
+                    if m.state == "working" {
+                        m.state = "idle".to_string();
+                    }
                 }
+                push_info_message(
+                    current,
+                    "lead",
+                    "user",
+                    &result_text,
+                    "result",
+                    Some("团队已汇总交付成果，等待你验收确认或打回返工。".to_string()),
+                )?;
                 Ok(result_text.clone())
             },
         )?;
         Ok(final_result)
+    }
+
+    pub fn team_pause(&self, id_or_session_id: &str) -> Result<PersistentAgentTeam, OrchestratorError> {
+        let team = self
+            .store
+            .get_persistent_team(id_or_session_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("Team not found: {id_or_session_id}")))?;
+        if team.id != id_or_session_id && team.session_id != id_or_session_id {
+            return Err(conflict(
+                "Only the team or lead execution context controls team lifecycle",
+            ));
+        }
+        if team.status == "paused" {
+            let mut out = team;
+            self.enrich_team_live_state(&mut out);
+            return Ok(out);
+        }
+        if team.status != "running" {
+            return Err(conflict("只有运行中的团队才能暂停"));
+        }
+
+        let member_sessions: Vec<String> = team
+            .members
+            .iter()
+            .map(|m| m.session_id.clone())
+            .collect();
+
+        self.store
+            .change_persistent_team(&team.id, None, |current| {
+                if current.status != "running" {
+                    return Ok(());
+                }
+                let now = Utc::now().timestamp_millis();
+                current.status = "paused".to_string();
+                current.paused_at = Some(now);
+                for m in &mut current.members {
+                    if m.state == "working" {
+                        m.state = "idle".to_string();
+                    }
+                    m.delivery_id = None;
+                }
+                push_info_message(
+                    current,
+                    "scheduler",
+                    "lead",
+                    "团队已暂停运行。你可以在恢复前补充或调整要求。",
+                    "system",
+                    Some("你已暂停团队运行，可先调整要求再随时恢复。".to_string()),
+                )?;
+                Ok(())
+            })?;
+
+        for sid in member_sessions {
+            self.team_runtime.clear_activity(&sid);
+            let _ = self.cancel_session_cascade(&sid);
+        }
+
+        self.team_get(&team.id, None)?
+            .ok_or_else(|| StoreError::NotFound(format!("Team not found: {}", team.id)).into())
+    }
+
+    pub fn team_resume(
+        &self,
+        id_or_session_id: &str,
+        action_id: &str,
+    ) -> Result<PersistentAgentTeam, OrchestratorError> {
+        let team = self
+            .store
+            .get_persistent_team(id_or_session_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("Team not found: {id_or_session_id}")))?;
+        if team.id != id_or_session_id && team.session_id != id_or_session_id {
+            return Err(conflict(
+                "Only the team or lead execution context controls team lifecycle",
+            ));
+        }
+        if team.status != "paused" {
+            return Err(conflict("只有已暂停的团队才能恢复运行"));
+        }
+
+        self.store
+            .change_persistent_team(&team.id, Some(action_id), |current| {
+                if current.status != "paused" {
+                    return Err(store_conflict("只有已暂停的团队才能恢复运行"));
+                }
+                current.status = "running".to_string();
+                current.paused_at = None;
+                for m in &mut current.members {
+                    if m.state == "stopped" {
+                        m.state = "idle".to_string();
+                    }
+                    m.delivery_id = None;
+                }
+                let resume_targets: Vec<(String, String, String)> = current
+                    .members
+                    .iter()
+                    .filter(|m| m.state != "awaiting_model" && m.state != "error")
+                    .filter_map(|m| {
+                        let active = current.tasks.iter().find(|t| {
+                            t.owner.as_deref() == Some(m.id.as_str()) && t.status == "in_progress"
+                        })?;
+                        let has_mail = current
+                            .messages
+                            .iter()
+                            .any(|msg| msg.to == m.id && msg.delivery == "pending");
+                        if has_mail {
+                            None
+                        } else {
+                            Some((m.id.clone(), active.id.clone(), active.title.clone()))
+                        }
+                    })
+                    .collect();
+                for (mid, tid, title) in resume_targets {
+                    push_message(
+                        current,
+                        "scheduler",
+                        mid,
+                        &format!(
+                            "Team resumed after pause. Continue your in-progress task \"{title}\" ({tid}). Inspect the workspace and TaskList first; do not repeat completed edits."
+                        ),
+                        "system",
+                        Some(format!("团队已恢复，继续推进：{title}")),
+                        Some(tid),
+                        None,
+                    )?;
+                }
+                push_info_message(
+                    current,
+                    "scheduler",
+                    "lead",
+                    "团队已恢复运行。",
+                    "system",
+                    Some("你已恢复团队运行。".to_string()),
+                )?;
+                Ok(())
+            })?;
+
+        self.notify_team_scheduler();
+        self.team_get(&team.id, None)?
+            .ok_or_else(|| StoreError::NotFound(format!("Team not found: {}", team.id)).into())
+    }
+
+    pub fn team_review(
+        &self,
+        id_or_session_id: &str,
+        decision: &str,
+        feedback: Option<&str>,
+        action_id: &str,
+    ) -> Result<PersistentAgentTeam, OrchestratorError> {
+        let team = self
+            .store
+            .get_persistent_team(id_or_session_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("Team not found: {id_or_session_id}")))?;
+        if team.id != id_or_session_id && team.session_id != id_or_session_id {
+            return Err(conflict(
+                "Only the team or lead execution context controls team lifecycle",
+            ));
+        }
+        if team.status != "awaiting_review" {
+            return Err(conflict("当前团队不在待验收状态"));
+        }
+        if decision != "approve" && decision != "reject" {
+            return Err(conflict("验收决策必须为 approve 或 reject"));
+        }
+        let feedback_text = if decision == "reject" {
+            Some(validate_text(feedback.unwrap_or(""), MAX_TEAM_TEXT_LEN)?)
+        } else {
+            None
+        };
+
+        let member_sessions: Vec<String> = team
+            .members
+            .iter()
+            .map(|m| m.session_id.clone())
+            .collect();
+
+        self.store
+            .change_persistent_team(&team.id, Some(action_id), |current| {
+                if current.status != "awaiting_review" {
+                    return Err(store_conflict("当前团队不在待验收状态"));
+                }
+                if decision == "approve" {
+                    let now = Utc::now().timestamp_millis();
+                    current.status = "completed".to_string();
+                    current.ended_at = Some(now);
+                    current.review_requested_at = None;
+                    for m in &mut current.members {
+                        m.state = "stopped".to_string();
+                    }
+                    push_info_message(
+                        current,
+                        "user",
+                        "lead",
+                        "用户已验收通过，本次团队协作结项。",
+                        "system",
+                        Some("你已验收通过，团队协作圆满结项。".to_string()),
+                    )?;
+                    return Ok(());
+                }
+                let fb = feedback_text.clone().unwrap_or_default();
+                current.status = "running".to_string();
+                current.review_feedback = Some(fb.clone());
+                current.ended_at = None;
+                current.review_requested_at = None;
+                current.result = None;
+                for m in &mut current.members {
+                    if m.state == "stopped" {
+                        m.state = "idle".to_string();
+                    }
+                }
+                push_message(
+                    current,
+                    "user",
+                    "lead",
+                    &format!(
+                        "User requested revisions during acceptance review.\nFeedback:\n{fb}\n\nInspect the existing workspace, TaskList and prior deliverables. Reuse retained teammates who already know the codebase, create focused follow-up tasks with concrete acceptance criteria, verify the fixes, and call TeamFinish again when ready for review."
+                    ),
+                    "message",
+                    Some(format!("你已打回返工：{}", truncate_chars(&fb, 120))),
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })?;
+
+        if decision == "approve" {
+            for sid in member_sessions {
+                self.team_runtime.clear_activity(&sid);
+            }
+        } else {
+            self.notify_team_scheduler();
+        }
+        self.team_get(&team.id, None)?
+            .ok_or_else(|| StoreError::NotFound(format!("Team not found: {}", team.id)).into())
+    }
+
+    pub fn team_continue(
+        &self,
+        id_or_session_id: &str,
+        instruction: &str,
+        action_id: &str,
+    ) -> Result<PersistentAgentTeam, OrchestratorError> {
+        let team = self
+            .store
+            .get_persistent_team(id_or_session_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("Team not found: {id_or_session_id}")))?;
+        if team.id != id_or_session_id && team.session_id != id_or_session_id {
+            return Err(conflict(
+                "Only the team or lead execution context controls team lifecycle",
+            ));
+        }
+        if team.status != "completed" && team.status != "stopped" {
+            return Err(conflict("只有已结束或已停止的团队才能续派新任务"));
+        }
+        let next_instruction = validate_text(instruction, MAX_TEAM_TEXT_LEN)?;
+
+        self.store
+            .change_persistent_team(&team.id, Some(action_id), |current| {
+                if current.status != "completed" && current.status != "stopped" {
+                    return Err(store_conflict("只有已结束或已停止的团队才能续派新任务"));
+                }
+                current.status = "running".to_string();
+                current.ended_at = None;
+                current.paused_at = None;
+                current.review_requested_at = None;
+                current.review_feedback = None;
+                current.result = None;
+                for m in &mut current.members {
+                    if m.state == "stopped" || m.state == "error" {
+                        m.state = "idle".to_string();
+                        m.error = None;
+                    }
+                    m.delivery_id = None;
+                }
+                push_message(
+                    current,
+                    "user",
+                    "lead",
+                    &format!(
+                        "Follow-up request for this existing team (reusing retained members and workspace context):\n{next_instruction}\n\nInspect TaskList and current project state, assign concrete follow-up tasks to suitable existing teammates (or add specialists if needed within the 5-member limit), verify the deliverables, and call TeamFinish when ready for review."
+                    ),
+                    "message",
+                    Some(format!(
+                        "你追加了新一轮要求：{}",
+                        truncate_chars(&next_instruction, 120)
+                    )),
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })?;
+
+        self.notify_team_scheduler();
+        self.team_get(&team.id, None)?
+            .ok_or_else(|| StoreError::NotFound(format!("Team not found: {}", team.id)).into())
     }
 
     pub fn team_stop(&self, id_or_session_id: &str) -> Result<PersistentAgentTeam, OrchestratorError> {
@@ -1752,7 +2333,7 @@ impl Orchestrator {
                 "Only the team or lead execution context controls team lifecycle",
             ));
         }
-        if team.status != "running" {
+        if team.status == "completed" || team.status == "stopped" {
             let mut out = team;
             self.enrich_team_live_state(&mut out);
             return Ok(out);
@@ -1769,6 +2350,8 @@ impl Orchestrator {
                 let now = Utc::now().timestamp_millis();
                 current.status = "stopped".to_string();
                 current.ended_at = Some(now);
+                current.paused_at = None;
+                current.review_requested_at = None;
                 for t in &mut current.tasks {
                     if t.status == "pending" || t.status == "in_progress" {
                         t.status = "cancelled".to_string();
@@ -1787,6 +2370,7 @@ impl Orchestrator {
             })?;
 
         for sid in member_sessions {
+            self.team_runtime.clear_activity(&sid);
             let _ = self.cancel_session_cascade(&sid);
         }
 
@@ -1813,7 +2397,7 @@ impl Orchestrator {
 
         self.store
             .change_persistent_team(team_id, Some(action_id), |current| {
-                if current.status != "running" {
+                if current.status != "running" && current.status != "paused" {
                     return Err(store_conflict("团队已结束，无法修改模型"));
                 }
                 let current_version = current.model_policy.as_ref().map(|p| p.version).unwrap_or(0);
@@ -1886,7 +2470,7 @@ impl Orchestrator {
 
         self.store
             .change_persistent_team(team_id, Some(action_id), |current| {
-                if current.status != "running"
+                if (current.status != "running" && current.status != "paused")
                     || current
                         .model_policy
                         .as_ref()
@@ -2400,14 +2984,25 @@ impl Orchestrator {
                     + s.total_cache_read_tokens
                     + s.total_cache_write_tokens;
             }
+            if current.status == "paused" || current.status == "awaiting_review" {
+                target.state = if has_approval {
+                    "awaiting_approval".to_string()
+                } else {
+                    "idle".to_string()
+                };
+                self.team_runtime.clear_activity(&session_id);
+                return Ok(());
+            }
             if current.status != "running" {
                 target.state = "stopped".to_string();
+                self.team_runtime.clear_activity(&session_id);
                 return Ok(());
             }
             if has_approval {
                 target.state = "awaiting_approval".to_string();
                 return Ok(());
             }
+            self.team_runtime.clear_activity(&session_id);
             match &turn_result {
                 Ok(run) if run.status == RunStatus::Completed => {
                     target.state = "idle".to_string();
@@ -2822,7 +3417,10 @@ impl Orchestrator {
                 let result = args.get("result").and_then(Value::as_str).unwrap_or("");
                 let action_id = format!("tool:{session_id}:{tool_call_id}");
                 match self.team_finish(session_id, result, &action_id) {
-                    Ok(final_res) => Some(json_ok(json!({ "result": final_res }))),
+                    Ok(final_res) => Some(json_ok(json!({
+                        "status": "awaiting_review",
+                        "result": final_res
+                    }))),
                     Err(e) => Some(json_err(e)),
                 }
             }
@@ -2843,7 +3441,11 @@ impl Orchestrator {
         let run = self.store.create_run(&session.id)?;
         self.store.mark_run_running(&run.id)?;
 
-        let first_artifact = image_artifact_ids.first().cloned();
+        let stored_artifacts = if image_artifact_ids.is_empty() {
+            None
+        } else {
+            Some(image_artifact_ids.join(","))
+        };
         let user_item = self.store.append_transcript_item(NewTranscriptItem {
             session_id: session.id.clone(),
             run_id: Some(run.id.clone()),
@@ -2856,7 +3458,7 @@ impl Orchestrator {
             tool_call_id: None,
             tool_name: None,
             is_error: false,
-            artifact_id: first_artifact,
+            artifact_id: stored_artifacts,
         })?;
 
         let _ = self.event_tx.send(SessionEvent::RunStarted {
@@ -2912,9 +3514,11 @@ impl Orchestrator {
                                 previous.push(json!({ "role": role, "text": item.content }));
                             }
                             if item.role == TranscriptRole::User {
-                                if let Some(aid) = item.artifact_id {
-                                    if seen_art.insert(aid.clone()) {
-                                        artifacts.push(json!({ "id": aid, "kind": "image" }));
+                                if let Some(raw_ids) = item.artifact_id {
+                                    for aid in raw_ids.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                        if seen_art.insert(aid.to_string()) {
+                                            artifacts.push(json!({ "id": aid, "kind": "image" }));
+                                        }
                                     }
                                 }
                             }
@@ -3199,5 +3803,130 @@ mod team_regression_tests {
         assert!(user_prompt.content.contains("第一条进度消息"));
         assert!(user_prompt.content.contains("第二条测试消息"));
         assert!(user_prompt.content.contains("第三条补充消息"));
+    }
+
+    #[test]
+    fn pause_resume_review_rework_continue_and_live_approvals_work() {
+        let (_d, _w, orch, team) = setup_team_fixture();
+        let lead_sid = team.session_id.clone();
+
+        let dev = orch
+            .team_add_member(&lead_sid, "dev", "实现功能", "add-dev", None, None, None)
+            .unwrap();
+        let t1 = orch
+            .team_create_task(&lead_sid, "核心功能", "完成基础实现", Some("dev"), vec![], vec![], "ct-1")
+            .unwrap();
+        orch.team_update_task(&lead_sid, &t1.id, None, Some("in_progress"), None, None, "claim-1")
+            .unwrap();
+
+        // Pause preserves in_progress task and allows queuing user message while paused
+        let paused = orch.team_pause(&team.id).unwrap();
+        assert_eq!(paused.status, "paused");
+        assert_eq!(paused.tasks[0].status, "in_progress");
+        orch.team_send_message(&lead_sid, "lead", "暂停期间补充要求", "pm-1", true, None)
+            .unwrap();
+
+        // Pending approvals are enriched live onto team members
+        let run = orch.store.create_run(&dev.session_id).unwrap();
+        let approval = orch
+            .store
+            .create_approval(
+                &dev.session_id,
+                &run.id,
+                "bash",
+                "执行检查命令 npm test",
+                &json!({ "command": "npm test" }),
+            )
+            .unwrap();
+        let with_approval = orch.team_get(&team.id, None).unwrap().unwrap();
+        let dev_snap = with_approval
+            .members
+            .iter()
+            .find(|m| m.id == dev.id)
+            .unwrap();
+        assert_eq!(dev_snap.state, "awaiting_approval");
+        assert_eq!(dev_snap.pending_approvals.as_ref().map(|v| v.len()), Some(1));
+        assert_eq!(
+            dev_snap.pending_approvals.as_ref().unwrap()[0].summary,
+            "执行检查命令 npm test"
+        );
+        assert_eq!(
+            dev_snap.activity.as_ref().map(|a| a.kind.as_str()),
+            Some("approval")
+        );
+        let _ = orch.store.resolve_approval(&approval.id, wuming_protocol::ApprovalStatus::Approved);
+
+        // Resume restores running status
+        let resumed = orch.team_resume(&team.id, "res-1").unwrap();
+        assert_eq!(resumed.status, "running");
+
+        // Complete task & clear pending mail so lead can submit TeamFinish
+        orch.team_update_task(
+            &dev.session_id,
+            &t1.id,
+            None,
+            Some("completed"),
+            Some("核心功能已完成并验证"),
+            None,
+            "done-1",
+        )
+        .unwrap();
+        orch.store
+            .change_persistent_team(&team.id, None, |cur| {
+                for m in &mut cur.messages {
+                    if m.delivery == "pending" {
+                        m.delivery = "delivered".to_string();
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // TeamFinish -> awaiting_review
+        orch.team_finish(&lead_sid, "第一版交付物已完成", "fin-1").unwrap();
+        let awaiting = orch.team_get(&team.id, None).unwrap().unwrap();
+        assert_eq!(awaiting.status, "awaiting_review");
+        assert_eq!(awaiting.result.as_deref(), Some("第一版交付物已完成"));
+
+        // Reject with feedback -> back to running with feedback queued for lead
+        let rejected = orch
+            .team_review(&team.id, "reject", Some("需要补齐异常处理"), "rev-reject")
+            .unwrap();
+        assert_eq!(rejected.status, "running");
+        assert_eq!(rejected.review_feedback.as_deref(), Some("需要补齐异常处理"));
+        assert!(rejected
+            .messages
+            .iter()
+            .any(|m| m.to == "lead" && m.delivery == "pending" && m.text.contains("需要补齐异常处理")));
+
+        // Mark mail delivered, resubmit and approve -> completed
+        orch.store
+            .change_persistent_team(&team.id, None, |cur| {
+                for m in &mut cur.messages {
+                    if m.delivery == "pending" {
+                        m.delivery = "delivered".to_string();
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        orch.team_finish(&lead_sid, "异常处理已补齐", "fin-2").unwrap();
+        let completed = orch.team_review(&team.id, "approve", None, "rev-approve").unwrap();
+        assert_eq!(completed.status, "completed");
+        assert!(completed.ended_at.is_some());
+
+        // Continue completed team -> reuses same members & session IDs
+        let continued = orch
+            .team_continue(&team.id, "再增加 CSV 导出功能", "cont-1")
+            .unwrap();
+        assert_eq!(continued.status, "running");
+        assert_eq!(
+            continued.members.iter().find(|m| m.id == dev.id).map(|m| m.session_id.as_str()),
+            Some(dev.session_id.as_str())
+        );
+        assert!(continued
+            .messages
+            .iter()
+            .any(|m| m.to == "lead" && m.delivery == "pending" && m.text.contains("CSV 导出功能")));
     }
 }

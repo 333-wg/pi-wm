@@ -483,15 +483,17 @@ pub fn official_model_to_profile(spec: &OfficialModelSpec) -> ModelProfile {
 }
 
 pub fn official_model_to_metadata(spec: &OfficialModelSpec) -> Value {
+    let provider_name = official_provider_display_name(spec.provider);
     json!({
         "model": { "provider": spec.provider, "id": spec.id },
-        "name": format!("{} ({})", spec.name, official_provider_display_name(spec.provider)),
+        "name": format!("{} ({})", spec.name, provider_name),
         "reasoning": spec.reasoning,
         "thinkingLevels": spec.thinking_levels,
         "input": spec.input,
         "contextWindow": spec.context_window,
         "maxOutputTokens": spec.max_output_tokens,
-        "authenticated": true
+        "authenticated": true,
+        "serviceName": format!("{} 官方账号", provider_name)
     })
 }
 

@@ -35,11 +35,30 @@ use crate::prompt::{build_live_prompt, build_sayhand_live_prompt};
 use crate::protocol::Platform;
 
 pub const DEFAULT_GEMINI_LIVE_PROVIDER: &str = "gemini-live:auto";
+pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Aoede";
 const GEMINI_REST_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 const GEMINI_WS_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const RESUMPTION_TTL_SECS: u64 = 2 * 60 * 60;
 const SETUP_TIMEOUT_SECS: u64 = 15;
 const MAX_VIDEO_FPS: f32 = 1.0;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveVoicePreset {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+pub const GEMINI_LIVE_VOICE_PRESETS: &[LiveVoicePreset] = &[
+    LiveVoicePreset { id: "Aoede", label: "Aoede（清亮自然女声 · 推荐）" },
+    LiveVoicePreset { id: "Zephyr", label: "Zephyr（明亮温和女声）" },
+    LiveVoicePreset { id: "Kore", label: "Kore（知性沉稳女声）" },
+    LiveVoicePreset { id: "Leda", label: "Leda（温柔柔和女声）" },
+    LiveVoicePreset { id: "Charon", label: "Charon（沉稳磁性男声 · 管家风）" },
+    LiveVoicePreset { id: "Orus", label: "Orus（干练专业男声）" },
+    LiveVoicePreset { id: "Puck", label: "Puck（轻快活泼男声）" },
+    LiveVoicePreset { id: "Fenrir", label: "Fenrir（低沉有力男声）" },
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,17 +70,24 @@ pub struct LiveConfig {
     pub full_duplex: bool,
     #[serde(default = "default_max_fps")]
     pub max_fps: f32,
-    /// True (default): Authentic Sayhand dual-brain mode — Live acts as always-on Ears & Eyes,
-    /// delegating all desktop clicking/multi-step work to the high-IQ Vision Brain + Pre-Aiming Executor.
-    #[serde(default = "default_true")]
+    /// False (default): Authentic Freefall Live mode — Live directly calls fast `act`/`find`/`check`/`draw`/`open_app`
+    /// in ~0.3s and only delegates complex multi-step jobs via `task(op="delegate")`.
+    /// True: Optional Sayhand dual-brain mode routing every action through the Vision Brain.
+    #[serde(default)]
     pub sayhand_brain: bool,
-    /// When false in Sayhand mode, Live stays silent like pure Sayhand; when true, gives ultra-brief voice acks.
+    /// When false in Sayhand mode, Live stays silent; when true, gives brief spoken replies.
     #[serde(default = "default_true")]
     pub live_voice_reply: bool,
+    /// Prebuilt Gemini Live voice name (e.g. `Aoede`, `Zephyr`, `Kore`, `Charon`, `Puck`).
+    #[serde(default = "default_live_voice")]
+    pub voice_name: String,
 }
 
 fn default_live_provider() -> String {
     DEFAULT_GEMINI_LIVE_PROVIDER.into()
+}
+fn default_live_voice() -> String {
+    DEFAULT_GEMINI_LIVE_VOICE.into()
 }
 fn default_true() -> bool {
     true
@@ -76,8 +102,9 @@ impl Default for LiveConfig {
             provider: default_live_provider(),
             full_duplex: true,
             max_fps: 1.0,
-            sayhand_brain: true,
+            sayhand_brain: false,
             live_voice_reply: true,
+            voice_name: default_live_voice(),
         }
     }
 }
@@ -1117,14 +1144,15 @@ pub async fn discover_gemini_live_models(api_key: &str) -> Result<Vec<Discovered
     Ok(found)
 }
 
-/// Build the battle-tested `BidiGenerateContentSetup` payload matching Google's Live API
-/// and Sayhand's Dual-Brain Ears/Eyes architecture (`sayhand_brain = true`).
+/// Build the battle-tested `BidiGenerateContentSetup` payload matching Freefall's Gemini Live API
+/// (with optional `speechConfig` prebuilt voice selection).
 pub fn build_gemini_setup_payload(
     model: &str,
     platform: Platform,
     resumption_handle: Option<&str>,
     sayhand_brain: bool,
     live_voice_reply: bool,
+    voice_name: &str,
 ) -> Value {
     let model_res = if model.starts_with("models/") {
         model.to_string()
@@ -1146,13 +1174,25 @@ pub fn build_gemini_setup_payload(
         (build_live_prompt(platform), live_tool_declarations())
     };
 
+    let mut gen_cfg = json!({
+        "responseModalities": ["AUDIO"],
+        "mediaResolution": "MEDIA_RESOLUTION_MEDIUM"
+    });
+    let clean_voice = voice_name.trim();
+    if !clean_voice.is_empty() {
+        gen_cfg["speechConfig"] = json!({
+            "voiceConfig": {
+                "prebuiltVoiceConfig": {
+                    "voiceName": clean_voice
+                }
+            }
+        });
+    }
+
     json!({
         "setup": {
             "model": model_res,
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "mediaResolution": "MEDIA_RESOLUTION_MEDIUM"
-            },
+            "generationConfig": gen_cfg,
             "systemInstruction": {
                 "parts": [{ "text": sys_text }]
             },
@@ -1162,7 +1202,7 @@ pub fn build_gemini_setup_payload(
             "realtimeInputConfig": {
                 "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
                 "automaticActivityDetection": {
-                    "silenceDurationMs": 550
+                    "silenceDurationMs": 380
                 }
             },
             "contextWindowCompression": {
@@ -1190,6 +1230,7 @@ pub async fn run_live_session(
             cfg.max_fps,
             cfg.sayhand_brain,
             cfg.live_voice_reply,
+            &cfg.voice_name,
             platform,
             &api_key,
             &mut inbound_rx,
@@ -1281,6 +1322,7 @@ async fn open_gemini_socket(
     resumption_handle: Option<&str>,
     sayhand_brain: bool,
     live_voice_reply: bool,
+    voice_name: &str,
 ) -> Result<GeminiConnectedSocket, String> {
     let mut req = GEMINI_WS_ENDPOINT
         .into_client_request()
@@ -1300,6 +1342,7 @@ async fn open_gemini_socket(
         resumption_handle,
         sayhand_brain,
         live_voice_reply,
+        voice_name,
     );
     ws.send(Message::Text(setup.to_string().into()))
         .await
@@ -1377,6 +1420,7 @@ async fn run_gemini_live(
     max_fps: f32,
     sayhand_brain: bool,
     live_voice_reply: bool,
+    voice_name: &str,
     platform: Platform,
     api_key: &str,
     inbound_rx: &mut mpsc::UnboundedReceiver<LiveInbound>,
@@ -1413,7 +1457,17 @@ async fn run_gemini_live(
         if cancel.is_cancelled() {
             break;
         }
-        match open_gemini_socket(cand, platform, api_key, None, sayhand_brain, live_voice_reply).await {
+        match open_gemini_socket(
+            cand,
+            platform,
+            api_key,
+            None,
+            sayhand_brain,
+            live_voice_reply,
+            voice_name,
+        )
+        .await
+        {
             Ok(sock) => {
                 active_model = cand.clone();
                 conn = Some(sock);
@@ -1734,6 +1788,7 @@ async fn run_gemini_live(
                 valid_handle.as_deref(),
                 sayhand_brain,
                 live_voice_reply,
+                voice_name,
             )
             .await
             {
@@ -2015,8 +2070,9 @@ mod tests {
             "gemini-2.5-flash-native-audio-preview-12-2025",
             Platform::Windows,
             Some("handle-abc"),
+            false,
             true,
-            true,
+            "Aoede",
         );
         assert_eq!(
             payload.pointer("/setup/model").and_then(Value::as_str),
@@ -2025,6 +2081,12 @@ mod tests {
         assert_eq!(
             payload.pointer("/setup/generationConfig/responseModalities"),
             Some(&json!(["AUDIO"]))
+        );
+        assert_eq!(
+            payload
+                .pointer("/setup/generationConfig/speechConfig/voiceConfig/prebuiltVoiceConfig/voiceName")
+                .and_then(Value::as_str),
+            Some("Aoede")
         );
         assert!(payload.pointer("/setup/contextWindowCompression/slidingWindow").is_some());
         assert_eq!(

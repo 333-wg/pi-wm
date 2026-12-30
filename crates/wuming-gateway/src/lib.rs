@@ -513,6 +513,12 @@ async fn rename_session(
         .store()
         .rename_session(&id, &body.title)
         .map_err(bad_request_err)?;
+    state
+        .orchestrator
+        .emit_event(wuming_protocol::SessionEvent::SessionTitleUpdated {
+            session_id: s.id.clone(),
+            title: s.title.clone(),
+        });
     Ok(Json(json!({ "session": s })))
 }
 

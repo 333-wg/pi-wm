@@ -24,7 +24,7 @@ pub const GRID_MAX: i64 = 1000;
 
 pub const MUTATING_VERBS: &[&str] = &[
     "click", "double", "drag", "scroll", "move", "type", "press", "hold", "release", "el_press",
-    "el_type", "el_focus", "open", "copy", "point",
+    "el_named", "el_type", "el_focus", "open", "copy", "point",
 ];
 
 pub const GUIDE_VERBS: &[&str] = &[
@@ -296,7 +296,7 @@ pub fn usage_hint_for_line(raw: &str) -> &'static str {
         "drag" => "drag X1 Y1 X2 Y2",
         "scroll" => "scroll X Y DX DY  (DY > 0 scrolls down)",
         "type" => "type \"text\"  or  type #N \"text\"",
-        "press" => "press ctrl+l  or  press return  or  press #N",
+        "press" => "press ctrl+l  or  press return  or  press #N  or  press \"Button Name\"  or  press button \"Name\"",
         "hold" => "hold ctrl  or  hold mouse left",
         "release" => "release ctrl  or  release mouse  or  release all",
         "open" => "open \"AppName\"  or  open \"https://...\"",
@@ -536,7 +536,8 @@ pub fn parse_line(
             make("type", m, None)
         }
         "press" => {
-            if let Some(n) = parse_element_id(rest.trim()) {
+            let trimmed = rest.trim();
+            if let Some(n) = parse_element_id(trimmed) {
                 let mut m = Map::new();
                 m.insert("n".into(), json!(n));
                 if let Some(el) = elements.and_then(|t| t.get(n)) {
@@ -544,7 +545,40 @@ pub fn parse_line(
                 }
                 return make("el_press", m, None);
             }
-            let keys = match parse_combo(rest) {
+            // Freefall `named_press` syntax: `press "Name"` or `press <role> "Name"`
+            if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+                let name = match unquote(trimmed) {
+                    Ok(t) => t.trim().to_string(),
+                    Err(e) => return reject(e),
+                };
+                if name.is_empty() || name.chars().count() > 120 {
+                    return reject("press \"Name\" requires 1..=120 chars".into());
+                }
+                let mut m = Map::new();
+                m.insert("name".into(), json!(name));
+                return make("el_named", m, None);
+            }
+            if let Some(sp) = trimmed.find(char::is_whitespace) {
+                let maybe_role = &trimmed[..sp];
+                let tail = trimmed[sp..].trim();
+                if (tail.starts_with('"') || tail.starts_with('\''))
+                    && crate::named_press::role_word(maybe_role).is_some()
+                {
+                    let role = crate::named_press::role_word(maybe_role).unwrap();
+                    let name = match unquote(tail) {
+                        Ok(t) => t.trim().to_string(),
+                        Err(e) => return reject(e),
+                    };
+                    if name.is_empty() || name.chars().count() > 120 {
+                        return reject("press <role> \"Name\" requires 1..=120 chars".into());
+                    }
+                    let mut m = Map::new();
+                    m.insert("name".into(), json!(name));
+                    m.insert("role".into(), json!(role));
+                    return make("el_named", m, None);
+                }
+            }
+            let keys = match parse_combo(trimmed) {
                 Ok(k) => k,
                 Err(e) => return reject(e),
             };
@@ -1334,7 +1368,13 @@ pub fn split_glued_commands(raw_line: &str) -> Vec<String> {
                     .unwrap_or(cur.len() - tok_start);
                 let tok_end = tok_start + tok_rel_end;
                 let tok = &cur[tok_start..tok_end];
-                if !tok.is_empty() && !tok.starts_with('#') && parse_combo(tok).is_err() {
+                if !tok.is_empty()
+                    && !tok.starts_with('#')
+                    && !tok.starts_with('"')
+                    && !tok.starts_with('\'')
+                    && crate::named_press::role_word(tok).is_none()
+                    && parse_combo(tok).is_err()
+                {
                     for (rel_idx, ch) in tok.char_indices().skip(1) {
                         if ch.is_ascii_alphabetic() {
                             let abs_idx = tok_start + rel_idx;

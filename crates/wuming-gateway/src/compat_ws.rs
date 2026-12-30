@@ -21,8 +21,8 @@ use wuming_eval::{evaluate_structural_v1, verify_trajectory_chain, GraderSpec};
 use wuming_mcp::McpServerConfig;
 use wuming_protocol::{
     estimate_usage_cost_usd, is_official_provider, parse_official_model_profile_id, ApprovalPolicy,
-    MemoryLifecycle, ModelProfile, ModelRef, ProviderKind, SandboxPolicy, SessionEvent,
-    SessionRecord, SkillSummary, ThinkingLevel, TranscriptItem, TranscriptRole,
+    ArtifactMetadata, MemoryLifecycle, ModelProfile, ModelRef, ProviderKind, SandboxPolicy,
+    SessionEvent, SessionRecord, SkillSummary, ThinkingLevel, TranscriptItem, TranscriptRole,
 };
 use wuming_store::UpsertModelInput;
 
@@ -198,9 +198,27 @@ async fn handle_compat_ws_inner(
                 | SessionEvent::CompactionProgress { session_id, .. }
                 | SessionEvent::ContextUpdated { session_id, .. }
                 | SessionEvent::RequestUsageRecorded { session_id, .. }
-                | SessionEvent::RunFinished { session_id, .. } => session_id.clone(),
+                | SessionEvent::RunFinished { session_id, .. }
+                | SessionEvent::SessionTitleUpdated { session_id, .. } => session_id.clone(),
                 SessionEvent::ApprovalRequested { approval } => approval.session_id.clone(),
             };
+
+            if matches!(&evt, SessionEvent::SessionTitleUpdated { .. }) {
+                let allowed = match &phone_evt {
+                    None => true,
+                    Some(p) => state_evt
+                        .orchestrator
+                        .store()
+                        .get_session(&sid)
+                        .map(|s| p.workspace_ids.iter().any(|w| w == &s.workspace_id))
+                        .unwrap_or(false),
+                };
+                if allowed {
+                    let phase_hint = session_phase_str(&state_evt, &sid);
+                    push_snapshot(&sid, phase_hint, true);
+                }
+                continue;
+            }
 
             let phase_change: Option<&str> = match &evt {
                 SessionEvent::RunStarted { .. } => Some("turn"),
@@ -1403,7 +1421,14 @@ async fn dispatch_command(
         }
         "model.custom.test" => {
             let mref = &cmd["model"];
-            let m = resolve_custom_model_ref(store, mref)?;
+            let m = if phone_principal.is_some() {
+                resolve_model_ref_strict(state, mref)?
+            } else {
+                resolve_custom_model_ref(store, mref)?
+            };
+            if m.provider == ProviderKind::Demo || is_official_provider(&model_provider_label(&m)) {
+                return Err(("forbidden", "只能测试电脑已配置的自定义模型".into()));
+            }
             let (ms, _) = state
                 .orchestrator
                 .test_model_connection(&m.id)
@@ -1700,8 +1725,12 @@ async fn dispatch_command(
             if phone_principal.is_some() {
                 ensure_phone_session(store, phone_principal, sid)?;
             }
-            let name = cmd["name"].as_str().unwrap_or("未命名会话");
-            store.rename_session(sid, name).map_err(err_bad)?;
+            let name = cmd["name"].as_str().unwrap_or(wuming_store::DEFAULT_SESSION_TITLE);
+            let updated = store.rename_session(sid, name).map_err(err_bad)?;
+            state.orchestrator.emit_event(SessionEvent::SessionTitleUpdated {
+                session_id: updated.id.clone(),
+                title: updated.title.clone(),
+            });
             let snap = build_session_snapshot(state, sid, "idle")?;
             Ok(json!({ "type": "session.renamed", "snapshot": snap }))
         }
@@ -3091,6 +3120,23 @@ async fn dispatch_command(
             let g = store
                 .create_goal(sid, &s.workspace_id, title, objective, criteria, max_rounds, plan_steps)
                 .map_err(err_bad)?;
+            let goal_title_seed = if !objective.trim().is_empty() {
+                objective
+            } else if title.trim() != "新目标" {
+                title
+            } else {
+                ""
+            };
+            if let Some(suggested) = wuming_store::suggest_fallback_session_title(goal_title_seed, &[], 0) {
+                if let Ok(Some(updated)) =
+                    store.apply_auto_session_title(sid, &suggested, "fallback", None, false)
+                {
+                    state.orchestrator.emit_event(SessionEvent::SessionTitleUpdated {
+                        session_id: updated.id,
+                        title: updated.title,
+                    });
+                }
+            }
             Ok(json!({ "type": "goal.created", "goal": goal_to_wire(g) }))
         }
         "goal.start" | "goal.resume" => {
@@ -3536,10 +3582,125 @@ async fn dispatch_command(
                 .as_str()
                 .or_else(|| cmd["sessionId"].as_str())
                 .unwrap_or("");
+            if let Some(p) = phone_principal {
+                if let Some(existing) = state
+                    .orchestrator
+                    .team_get(id_or_sid, None)
+                    .map_err(err_internal)?
+                {
+                    let tw = existing.workspace_id.as_deref().unwrap_or("");
+                    ensure_phone_workspace(Some(p), tw)?;
+                }
+            }
             let stopped = state.orchestrator.team_stop(id_or_sid).map_err(err_bad)?;
             Ok(json!({
                 "type": "team.snapshot",
                 "team": serde_json::to_value(stopped).map_err(err_internal)?
+            }))
+        }
+        "team.pause" => {
+            let id_or_sid = cmd["teamId"]
+                .as_str()
+                .or_else(|| cmd["sessionId"].as_str())
+                .unwrap_or("");
+            if let Some(p) = phone_principal {
+                if let Some(existing) = state
+                    .orchestrator
+                    .team_get(id_or_sid, None)
+                    .map_err(err_internal)?
+                {
+                    let tw = existing.workspace_id.as_deref().unwrap_or("");
+                    ensure_phone_workspace(Some(p), tw)?;
+                }
+            }
+            let paused = state.orchestrator.team_pause(id_or_sid).map_err(err_bad)?;
+            Ok(json!({
+                "type": "team.snapshot",
+                "team": serde_json::to_value(paused).map_err(err_internal)?
+            }))
+        }
+        "team.resume" => {
+            let id_or_sid = cmd["teamId"]
+                .as_str()
+                .or_else(|| cmd["sessionId"].as_str())
+                .unwrap_or("");
+            if let Some(p) = phone_principal {
+                if let Some(existing) = state
+                    .orchestrator
+                    .team_get(id_or_sid, None)
+                    .map_err(err_internal)?
+                {
+                    let tw = existing.workspace_id.as_deref().unwrap_or("");
+                    ensure_phone_workspace(Some(p), tw)?;
+                }
+            }
+            let action_id = idempotency_key
+                .map(|k| format!("rpc:{}", scoped_idempotency_key(phone_principal, k)))
+                .unwrap_or_else(|| format!("rpc:{}", Uuid::new_v4()));
+            let resumed = state
+                .orchestrator
+                .team_resume(id_or_sid, &action_id)
+                .map_err(err_bad)?;
+            Ok(json!({
+                "type": "team.snapshot",
+                "team": serde_json::to_value(resumed).map_err(err_internal)?
+            }))
+        }
+        "team.review" => {
+            let id_or_sid = cmd["teamId"]
+                .as_str()
+                .or_else(|| cmd["sessionId"].as_str())
+                .unwrap_or("");
+            if let Some(p) = phone_principal {
+                if let Some(existing) = state
+                    .orchestrator
+                    .team_get(id_or_sid, None)
+                    .map_err(err_internal)?
+                {
+                    let tw = existing.workspace_id.as_deref().unwrap_or("");
+                    ensure_phone_workspace(Some(p), tw)?;
+                }
+            }
+            let decision = cmd["decision"].as_str().unwrap_or("");
+            let feedback = cmd["feedback"].as_str();
+            let action_id = idempotency_key
+                .map(|k| format!("rpc:{}", scoped_idempotency_key(phone_principal, k)))
+                .unwrap_or_else(|| format!("rpc:{}", Uuid::new_v4()));
+            let updated = state
+                .orchestrator
+                .team_review(id_or_sid, decision, feedback, &action_id)
+                .map_err(err_bad)?;
+            Ok(json!({
+                "type": "team.snapshot",
+                "team": serde_json::to_value(updated).map_err(err_internal)?
+            }))
+        }
+        "team.continue" => {
+            let id_or_sid = cmd["teamId"]
+                .as_str()
+                .or_else(|| cmd["sessionId"].as_str())
+                .unwrap_or("");
+            if let Some(p) = phone_principal {
+                if let Some(existing) = state
+                    .orchestrator
+                    .team_get(id_or_sid, None)
+                    .map_err(err_internal)?
+                {
+                    let tw = existing.workspace_id.as_deref().unwrap_or("");
+                    ensure_phone_workspace(Some(p), tw)?;
+                }
+            }
+            let instruction = cmd["instruction"].as_str().unwrap_or("");
+            let action_id = idempotency_key
+                .map(|k| format!("rpc:{}", scoped_idempotency_key(phone_principal, k)))
+                .unwrap_or_else(|| format!("rpc:{}", Uuid::new_v4()));
+            let updated = state
+                .orchestrator
+                .team_continue(id_or_sid, instruction, &action_id)
+                .map_err(err_bad)?;
+            Ok(json!({
+                "type": "team.snapshot",
+                "team": serde_json::to_value(updated).map_err(err_internal)?
             }))
         }
         "team.retry" => {
@@ -4038,9 +4199,19 @@ fn model_to_metadata_with_store(store: &wuming_store::Store, m: &ModelProfile) -
     let thinking_override = store.get_model_thinking_override(&m.id);
     let (reasoning, levels, mode, source) =
         infer_rust_model_thinking(&m.model_id, api, thinking_override.as_ref());
+    let provider_label = model_provider_label(m);
     let display_name = model_display_name(store, m);
+    let service_meta = if m.provider != ProviderKind::Demo && !is_official_provider(&provider_label) {
+        store
+            .get_custom_service(&provider_label)
+            .ok()
+            .flatten()
+            .map(|(svc, _)| svc)
+    } else {
+        None
+    };
     let mut meta = json!({
-        "model": { "provider": model_provider_label(m), "id": m.model_id },
+        "model": { "provider": provider_label, "id": m.model_id },
         "name": display_name,
         "api": api,
         "reasoning": reasoning,
@@ -4052,6 +4223,14 @@ fn model_to_metadata_with_store(store: &wuming_store::Store, m: &ModelProfile) -
         "custom": m.provider != ProviderKind::Demo,
         "serviceUrl": m.base_url
     });
+    if let Some(svc) = service_meta {
+        if let Some(name) = svc.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            meta["serviceName"] = json!(name);
+        }
+        if let Some(preset_id) = svc.preset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            meta["presetId"] = json!(preset_id);
+        }
+    }
     if reasoning {
         meta["thinkingLevels"] = levels;
     }
@@ -4191,16 +4370,27 @@ fn build_session_snapshot(state: &GatewayState, session_id: &str, phase_hint: &s
     let mref = json!({ "provider": model_provider_label(&model), "id": model.model_id });
     let transcript = store.list_transcript(&s.id).map_err(err_internal)?;
     let mut tool_inputs: HashMap<String, Value> = HashMap::new();
+    let mut user_artifacts: HashMap<String, ArtifactMetadata> = HashMap::new();
     for item in &transcript {
         if item.role == TranscriptRole::Assistant {
             for tc in &item.tool_calls {
                 tool_inputs.insert(tc.id.clone(), tc.arguments.clone());
             }
+        } else if item.role == TranscriptRole::User {
+            if let Some(ref raw_ids) = item.artifact_id {
+                for aid in raw_ids.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !user_artifacts.contains_key(aid) {
+                        if let Ok(meta) = store.get_artifact_meta(aid) {
+                            user_artifacts.insert(aid.to_string(), meta);
+                        }
+                    }
+                }
+            }
         }
     }
     let items: Vec<Value> = transcript
         .into_iter()
-        .filter_map(|it| transcript_to_wire(it, &mref, &tool_inputs))
+        .filter_map(|it| transcript_to_wire(it, &mref, &tool_inputs, &user_artifacts))
         .collect();
     let pending_approvals: Vec<Value> = store
         .list_pending_approvals(&s.id)
@@ -4318,20 +4508,111 @@ fn usage_request_to_wire(r: &wuming_protocol::UsageRequestRecord) -> Value {
     obj
 }
 
+fn normalize_artifact_mime_type(mime: &str) -> String {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "" => "application/octet-stream".to_string(),
+        "image/jpg" => "image/jpeg".to_string(),
+        _ => base,
+    }
+}
+
+fn artifact_meta_to_wire(meta: &ArtifactMetadata) -> Value {
+    json!({
+        "type": "artifact",
+        "artifact": {
+            "id": meta.id,
+            "name": meta.filename,
+            "mimeType": normalize_artifact_mime_type(&meta.mime_type),
+            "size": meta.size_bytes
+        }
+    })
+}
+
+fn strip_legacy_image_placeholders(text: &str, artifacts: &[&ArtifactMetadata]) -> String {
+    if artifacts.is_empty() || !text.contains("[图片附件:") {
+        return text.to_string();
+    }
+    let mut remaining_counts: HashMap<String, usize> = HashMap::new();
+    for meta in artifacts {
+        if normalize_artifact_mime_type(&meta.mime_type).starts_with("image/") {
+            let placeholder = format!("[图片附件: {}]", meta.filename);
+            *remaining_counts.entry(placeholder).or_insert(0) += 1;
+        }
+    }
+    if remaining_counts.is_empty() {
+        return text.to_string();
+    }
+    let mut removed_any = false;
+    let mut kept_lines = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(count) = remaining_counts.get_mut(trimmed) {
+            if *count > 0 {
+                *count -= 1;
+                removed_any = true;
+                continue;
+            }
+        }
+        kept_lines.push(line);
+    }
+    if !removed_any {
+        return text.to_string();
+    }
+    while kept_lines.first().is_some_and(|l| l.trim().is_empty()) {
+        kept_lines.remove(0);
+    }
+    while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        kept_lines.pop();
+    }
+    kept_lines.join("\n")
+}
+
 fn transcript_to_wire(
     item: TranscriptItem,
     model_ref: &Value,
     tool_inputs: &HashMap<String, Value>,
+    user_artifacts: &HashMap<String, ArtifactMetadata>,
 ) -> Option<Value> {
     let ts = item.created_at.timestamp_millis();
     match item.role {
         TranscriptRole::System => None,
-        TranscriptRole::User => Some(json!({
-            "id": item.id,
-            "createdAt": ts,
-            "type": "user",
-            "content": [{ "type": "text", "text": item.content }]
-        })),
+        TranscriptRole::User => {
+            let resolved_artifacts: Vec<&ArtifactMetadata> = item
+                .artifact_id
+                .as_deref()
+                .map(|raw_ids| {
+                    raw_ids
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .filter_map(|aid| user_artifacts.get(aid))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cleaned_text = strip_legacy_image_placeholders(&item.content, &resolved_artifacts);
+            let mut parts = Vec::new();
+            if !cleaned_text.trim().is_empty() {
+                parts.push(json!({ "type": "text", "text": cleaned_text }));
+            }
+            for meta in resolved_artifacts {
+                parts.push(artifact_meta_to_wire(meta));
+            }
+            if parts.is_empty() {
+                parts.push(json!({ "type": "text", "text": "" }));
+            }
+            Some(json!({
+                "id": item.id,
+                "createdAt": ts,
+                "type": "user",
+                "content": parts
+            }))
+        }
         TranscriptRole::Assistant => {
             let mut parts = Vec::new();
             if let Some(ref r) = item.reasoning {
@@ -4753,7 +5034,6 @@ fn extract_prompt_and_artifacts(
                 let mime = art["mimeType"].as_str().unwrap_or("");
                 if !id.is_empty() && (kind == "image" || mime.starts_with("image/")) {
                     image_ids.push(id.to_string());
-                    parts.push(format!("[图片附件: {name}]"));
                 } else if !id.is_empty() {
                     if let Ok(meta) = store.get_artifact_meta(id) {
                         if meta.size_bytes <= 64 * 1024 {
@@ -4889,13 +5169,152 @@ mod tests {
             artifact_id: None,
             created_at: now,
         };
-        let wire = transcript_to_wire(item, &json!({ "provider": "demo", "id": "demo" }), &tool_inputs)
-            .expect("tool item should serialize");
+        let wire = transcript_to_wire(
+            item,
+            &json!({ "provider": "demo", "id": "demo" }),
+            &tool_inputs,
+            &HashMap::new(),
+        )
+        .expect("tool item should serialize");
         assert_eq!(wire["type"], "tool");
         assert_eq!(wire["toolName"], "read_file");
         assert_eq!(wire["input"]["path"], "src/diagram-manager-data.js");
         assert_eq!(wire["input"]["start_line"], 1);
         assert_eq!(wire["input"]["end_line"], 80);
+    }
+
+    #[test]
+    fn transcript_to_wire_emits_user_image_artifacts_and_strips_legacy_placeholders() {
+        let now = Utc::now();
+        let mut user_artifacts = HashMap::new();
+        user_artifacts.insert(
+            "art_img_1".to_string(),
+            ArtifactMetadata {
+                id: "art_img_1".into(),
+                workspace_id: "ws_1".into(),
+                filename: "image.png".into(),
+                mime_type: "image/png".into(),
+                sha256: "abc".into(),
+                size_bytes: 114_776,
+                created_at: now,
+            },
+        );
+        user_artifacts.insert(
+            "art_img_2".to_string(),
+            ArtifactMetadata {
+                id: "art_img_2".into(),
+                workspace_id: "ws_1".into(),
+                filename: "shot.jpg".into(),
+                mime_type: "image/jpg".into(),
+                sha256: "def".into(),
+                size_bytes: 2048,
+                created_at: now,
+            },
+        );
+
+        // Legacy message with appended placeholder lines + text
+        let legacy_item = TranscriptItem {
+            id: "itm_user_1".into(),
+            session_id: "sess_1".into(),
+            run_id: Some("run_1".into()),
+            seq: 1,
+            role: TranscriptRole::User,
+            content: "帮我查一下 antigravity 到底为啥占这么多\n[图片附件: image.png]\n[图片附件: shot.jpg]".into(),
+            prompt_context: None,
+            reasoning: None,
+            reasoning_signature: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            artifact_id: Some("art_img_1,art_img_2".into()),
+            created_at: now,
+        };
+        let wire = transcript_to_wire(
+            legacy_item,
+            &json!({ "provider": "demo", "id": "demo" }),
+            &HashMap::new(),
+            &user_artifacts,
+        )
+        .expect("user item should serialize");
+        let parts = wire["content"].as_array().expect("content array");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "帮我查一下 antigravity 到底为啥占这么多");
+        assert_eq!(parts[1]["type"], "artifact");
+        assert_eq!(parts[1]["artifact"]["id"], "art_img_1");
+        assert_eq!(parts[1]["artifact"]["name"], "image.png");
+        assert_eq!(parts[1]["artifact"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["artifact"]["size"], 114_776);
+        assert_eq!(parts[2]["type"], "artifact");
+        assert_eq!(parts[2]["artifact"]["id"], "art_img_2");
+        assert_eq!(parts[2]["artifact"]["mimeType"], "image/jpeg");
+
+        // Image-only user message emits only artifact part without empty text bubble
+        let image_only = TranscriptItem {
+            id: "itm_user_2".into(),
+            session_id: "sess_1".into(),
+            run_id: Some("run_2".into()),
+            seq: 2,
+            role: TranscriptRole::User,
+            content: String::new(),
+            prompt_context: None,
+            reasoning: None,
+            reasoning_signature: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            artifact_id: Some("art_img_1".into()),
+            created_at: now,
+        };
+        let wire_only = transcript_to_wire(
+            image_only,
+            &json!({ "provider": "demo", "id": "demo" }),
+            &HashMap::new(),
+            &user_artifacts,
+        )
+        .expect("image-only user item should serialize");
+        let parts_only = wire_only["content"].as_array().expect("content array");
+        assert_eq!(parts_only.len(), 1);
+        assert_eq!(parts_only[0]["type"], "artifact");
+        assert_eq!(parts_only[0]["artifact"]["id"], "art_img_1");
+    }
+
+    #[test]
+    fn extract_prompt_and_artifacts_keeps_image_ids_without_placeholder_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (store, _) = wuming_store::Store::open(dir.path()).expect("open store");
+        let content = json!([
+            { "type": "text", "text": "看看这张图" },
+            {
+                "type": "artifact",
+                "artifact": {
+                    "id": "art_123",
+                    "name": "image.png",
+                    "mimeType": "image/png",
+                    "size": 1024
+                }
+            }
+        ]);
+        let (prompt, image_ids) = extract_prompt_and_artifacts(&store, &content);
+        assert_eq!(prompt, "看看这张图");
+        assert_eq!(image_ids, vec!["art_123".to_string()]);
+
+        let image_only = json!([
+            {
+                "type": "artifact",
+                "artifact": {
+                    "id": "art_456",
+                    "name": "only.png",
+                    "mimeType": "image/png",
+                    "size": 2048
+                }
+            }
+        ]);
+        let (empty_prompt, only_ids) = extract_prompt_and_artifacts(&store, &image_only);
+        assert_eq!(empty_prompt, "");
+        assert_eq!(only_ids, vec!["art_456".to_string()]);
     }
 
     #[test]

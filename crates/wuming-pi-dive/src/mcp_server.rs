@@ -26,11 +26,11 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "pi_dive_run_task",
-            "description": "Start a Pi-Dive desktop task in the current mode (or override mode: dry-run, background, drive, guide). Returns task id.",
+            "description": "Start a Pi-Dive desktop task (supports single tasks, instant commands, saved routines, and multi-task numbered/Markdown checklists) in the current mode or override mode (dry-run, background, drive, guide). Returns task id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string", "description": "Natural language task or instant command" },
+                    "text": { "type": "string", "description": "Natural language task, multi-task checklist, or instant command" },
                     "mode": { "type": "string", "enum": ["dry-run", "background", "drive", "guide"] },
                     "provider": { "type": "string", "description": "Optional vendor:model override" }
                 },
@@ -53,7 +53,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "pi_dive_act",
-            "description": "Execute up to 12 validated Pi-Dive command lines in order through the SafetyGate in the current mode.",
+            "description": "Execute up to 12 validated Pi-Dive command lines (including click, type, press KEY, press #N, press \"Name\", press button \"Name\", open, scroll) in order through the SafetyGate in the current mode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -743,9 +743,9 @@ async fn stream_gemini_native_conversation(
     };
 
     let first_resp_timeout = if think_hard {
-        Duration::from_secs(12)
+        Duration::from_secs(14)
     } else {
-        Duration::from_secs(6)
+        Duration::from_secs(8)
     };
     let mut last_err = String::new();
 

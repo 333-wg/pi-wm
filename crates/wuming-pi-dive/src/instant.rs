@@ -8,8 +8,11 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::commands::{quote, MAX_OPEN_CHARS, MAX_TYPE_CHARS};
+use crate::elements::ElementTable;
 use crate::keys::parse_combo;
 use crate::links::instant_link;
+use crate::named_press::instant_named_control;
+use crate::open_sites::site_for;
 use crate::protocol::Platform;
 
 pub const REPEAT_WINDOW_S: f64 = 15.0;
@@ -59,12 +62,48 @@ pub fn is_browser(app: Option<&str>) -> bool {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InstantIntent {
-    Open(String),
+    Open { target: String, switch: bool },
     Scroll { dx: i64, dy: i64, pages: f64 },
     Press(Vec<String>),
     Click { button: String, count: i64 },
     Type(String),
     RepeatScroll { scale: f64 },
+    /// Instant 1ms press of a uniquely matched accessible control by name (`press Save`, `点击 确认`).
+    Element { element: u32, name: String },
+}
+
+/// Map global desktop pointer coordinates `(gx, gy)` into frame pixels using `frame_region`
+/// `[origin_x, origin_y, width_pt, height_pt]` and `[frame_w, frame_h]` (Freefall `pointer_in_frame` parity).
+/// Returns `None` when the pointer is outside the captured frame.
+pub fn pointer_in_frame(
+    gx: f64,
+    gy: f64,
+    region: [f64; 4],
+    frame_size: [u32; 2],
+) -> Option<(i64, i64)> {
+    let [ox, oy, w_pt, h_pt] = region;
+    if !(gx.is_finite()
+        && gy.is_finite()
+        && ox.is_finite()
+        && oy.is_finite()
+        && w_pt > 0.0
+        && h_pt > 0.0
+        && frame_size[0] > 0
+        && frame_size[1] > 0)
+    {
+        return None;
+    }
+    let lx = gx - ox;
+    let ly = gy - oy;
+    if lx < 0.0 || ly < 0.0 || lx >= w_pt || ly >= h_pt {
+        return None;
+    }
+    let px = ((lx / w_pt) * frame_size[0] as f64).floor() as i64;
+    let py = ((ly / h_pt) * frame_size[1] as f64).floor() as i64;
+    Some((
+        px.clamp(0, frame_size[0].saturating_sub(1) as i64),
+        py.clamp(0, frame_size[1].saturating_sub(1) as i64),
+    ))
 }
 
 impl InstantIntent {
@@ -72,18 +111,31 @@ impl InstantIntent {
     /// that still pass through the exact same SafetyGate and execution mode.
     pub fn to_command_line(
         &self,
-        pointer: (i64, i64),
+        pointer: Option<(i64, i64)>,
+        frame_width: i64,
         frame_height: i64,
         last_scroll: Option<(f64, i64, i64)>,
         now_s: f64,
     ) -> Option<String> {
-        let (px, py) = pointer;
+        let (px, py) = pointer.unwrap_or((frame_width.max(2) / 2, frame_height.max(2) / 2));
         match self {
-            InstantIntent::Open(target) => Some(format!("open {}", quote(target))),
+            InstantIntent::Open { target, .. } => Some(format!("open {}", quote(target))),
+            InstantIntent::Element { element, .. } => {
+                if *element >= 1 {
+                    Some(format!("press #{element}"))
+                } else {
+                    None
+                }
+            }
             InstantIntent::Scroll { dx, dy, pages } => {
                 let final_dy = if pages.abs() > f64::EPSILON {
                     let h = frame_height.max(600) as f64;
-                    (pages * h * PAGE_FRACTION).round() as i64
+                    let raw = (pages * h * PAGE_FRACTION).round() as i64;
+                    if raw.abs() < NOTCH_PX {
+                        pages.signum() as i64 * NOTCH_PX
+                    } else {
+                        raw
+                    }
                 } else {
                     *dy
                 };
@@ -91,12 +143,13 @@ impl InstantIntent {
             }
             InstantIntent::Press(keys) => Some(format!("press {}", keys.join("+"))),
             InstantIntent::Click { button, count } => {
+                let (cx, cy) = pointer?;
                 if *count == 2 && button == "left" {
-                    Some(format!("double {px} {py}"))
+                    Some(format!("double {cx} {cy}"))
                 } else if button == "left" && *count == 1 {
-                    Some(format!("click {px} {py}"))
+                    Some(format!("click {cx} {cy}"))
                 } else {
-                    Some(format!("click {px} {py} {button} x{count}"))
+                    Some(format!("click {cx} {cy} {button} x{count}"))
                 }
             }
             InstantIntent::Type(text) => Some(format!("type {}", quote(text))),
@@ -105,8 +158,16 @@ impl InstantIntent {
                 if now_s - ts > REPEAT_WINDOW_S {
                     return None;
                 }
-                let ndx = ((ldx as f64) * scale).round() as i64;
-                let ndy = ((ldy as f64) * scale).round() as i64;
+                let scaled = |v: i64| -> i64 {
+                    if v == 0 {
+                        0
+                    } else {
+                        let mag = ((v.abs() as f64) * scale).round().max(40.0) as i64;
+                        v.signum() * mag
+                    }
+                };
+                let ndx = scaled(ldx);
+                let ndy = scaled(ldy);
                 if ndx == 0 && ndy == 0 {
                     return None;
                 }
@@ -114,6 +175,106 @@ impl InstantIntent {
             }
         }
     }
+}
+
+/// Extract a button/control name from `"press <Name>"`, `"click <Name>"`, `"点击 <按钮>"`, or `None`.
+/// Matches Freefall's `instant.button_name()` semantics (keys/chords and pointer-only words return `None`).
+pub fn button_name(raw_text: &str) -> Option<String> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.chars().count() > 240 {
+        return None;
+    }
+    let request = polite_prefix_re()
+        .replace(trimmed, "")
+        .trim()
+        .trim_end_matches(|c| matches!(c, '。' | '！' | '.' | '!'))
+        .to_string();
+    let request = request
+        .strip_suffix(" please")
+        .unwrap_or(&request)
+        .trim()
+        .to_string();
+    let low_start = request.to_ascii_lowercase();
+    let rest = if low_start.starts_with("press ") {
+        request[6..].trim()
+    } else if low_start.starts_with("click ") {
+        request[6..].trim()
+    } else if let Some(r) = request.strip_prefix("点击") {
+        r.trim()
+    } else if let Some(r) = request.strip_prefix("点一下") {
+        r.trim()
+    } else if let Some(r) = request.strip_prefix("按一下") {
+        r.trim()
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let name = if let Some(q) = strip_quotes(rest) {
+        q.trim().to_string()
+    } else {
+        let mut s = rest.to_string();
+        for p in ["on the ", "on ", "the "] {
+            if s.to_ascii_lowercase().starts_with(p) {
+                s = s[p.len()..].trim().to_string();
+                break;
+            }
+        }
+        if s.to_ascii_lowercase().ends_with(" button") {
+            s = s[..s.len() - " button".len()].trim().to_string();
+        }
+        if let Some(zh) = s.strip_suffix("按钮") {
+            s = zh.trim().to_string();
+        }
+        s
+    };
+    let collapsed = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty()
+        || collapsed.chars().count() > 60
+        || collapsed.split_whitespace().count() > 6
+        || collapsed.contains(['"', '“', '”', '«', '»'])
+    {
+        return None;
+    }
+    let low = collapsed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "here" | "there" | "it" | "that" | "this" | "them" | "on" | "me" | "again" | "twice"
+            | "这里" | "那里" | "这个" | "那个" | "一下"
+    ) {
+        return None;
+    }
+    // Keys and chords stay keyboard presses, never button names
+    let chord_check = |s: &str| {
+        let c = s
+            .trim()
+            .to_ascii_lowercase();
+        let c = c.strip_prefix("the ").unwrap_or(&c);
+        let c = c
+            .strip_suffix(" key")
+            .or_else(|| c.strip_suffix(" keys"))
+            .unwrap_or(c)
+            .trim();
+        let parts: Vec<&str> = c.split(|ch: char| ch.is_whitespace() || ch == '+').filter(|x| !x.is_empty()).collect();
+        !parts.is_empty() && parts.len() <= 5 && parse_combo(&parts.join("+")).is_ok()
+    };
+    if chord_check(rest) || chord_check(&collapsed) {
+        return None;
+    }
+    Some(collapsed)
+}
+
+/// Match an instant named-control press against the live accessibility table (`press Save`, `点击 确认`).
+pub fn match_instant_named(raw_text: &str, table: Option<&ElementTable>) -> Option<InstantIntent> {
+    let name = button_name(raw_text)?;
+    let n = instant_named_control(table, &name)?;
+    Some(InstantIntent::Element { element: n, name })
+}
+
+/// Curated website fallback when an instant `open <name>` finds no local app or folder.
+pub fn fallback_site_for_open(name: &str) -> Option<&'static str> {
+    site_for(name)
 }
 
 fn tasky_re() -> &'static Regex {
@@ -216,7 +377,10 @@ pub fn match_instant(
                 link = instant_link(candidate.trim_end_matches('.'));
             }
             if let Some(url) = link {
-                return Some(InstantIntent::Open(url));
+                return Some(InstantIntent::Open {
+                    target: url,
+                    switch: false,
+                });
             }
         }
     }
@@ -412,10 +576,75 @@ pub fn match_instant(
         "reload" | "refresh" | "reload page" | "refresh page" | "reload the page" | "refresh the page" => {
             return is_browser(app).then(|| InstantIntent::Press(vec![mod_key.into(), "r".into()]));
         }
-        "new tab" | "open new tab" | "open a new tab" => {
+        "new tab" | "open new tab" | "open a new tab" | "nueva pestaña" | "abrir nueva pestaña" => {
             return is_browser(app).then(|| InstantIntent::Press(vec![mod_key.into(), "t".into()]));
         }
+        "buscar en esta página" | "buscar en la página" | "abre la barra de búsqueda" => {
+            return is_browser(app).then(|| InstantIntent::Press(vec![mod_key.into(), "f".into()]));
+        }
+        "atrás" | "ir atrás" | "volver atrás" | "volver" | "regresar" => {
+            return is_browser(app).then(|| {
+                InstantIntent::Press(if mac {
+                    vec!["cmd".into(), "[".into()]
+                } else {
+                    vec!["option".into(), "left".into()]
+                })
+            });
+        }
+        "adelante" | "ir adelante" | "avanzar" => {
+            return is_browser(app).then(|| {
+                InstantIntent::Press(if mac {
+                    vec!["cmd".into(), "]".into()]
+                } else {
+                    vec!["option".into(), "right".into()]
+                })
+            });
+        }
+        "recargar" | "recargar la página" | "actualizar" | "actualizar la página" => {
+            return is_browser(app).then(|| InstantIntent::Press(vec![mod_key.into(), "r".into()]));
+        }
         _ => {}
+    }
+
+    // 3b. `switch to <App>` / `切换到 <App>` / `切到 <App>` (Freefall `instant._SWITCH` parity)
+    if let Some(rest) = clean
+        .strip_prefix("switch to ")
+        .or_else(|| clean.strip_prefix("Switch to "))
+        .or_else(|| clean.strip_prefix("切换到"))
+        .or_else(|| clean.strip_prefix("切到"))
+    {
+        let name = rest
+            .trim()
+            .trim_start_matches("the ")
+            .trim_start_matches("my ")
+            .trim_end_matches(" app")
+            .trim_end_matches(" application")
+            .trim();
+        let lower_name = name.to_ascii_lowercase();
+        const NOT_AN_APP: &[&str] = &[
+            "tab", "tabs", "window", "windows", "mode", "theme", "view", "account", "profile",
+            "desktop", "space", "screen", "page", "list", "grid", "column", "columns", "one",
+            "other", "next", "previous", "last", "first", "incognito", "fullscreen", "full",
+            "split", "dark", "light", "english", "language", "keyboard", "layout", "drive",
+            "background", "guide", "private", "dry-run", "it", "this", "that", "them", "him",
+            "her", "深色模式", "浅色模式", "英文", "中文", "标签页", "下个标签页", "上个标签页",
+            "驾驶模式", "后台模式", "向导模式",
+        ];
+        if !name.is_empty()
+            && !name.contains(['.', '/'])
+            && name.chars().count() <= 48
+            && name.split_whitespace().count() <= 4
+            && !tasky_re().is_match(name)
+            && !lower_name
+                .split_whitespace()
+                .any(|w| NOT_AN_APP.contains(&w))
+            && !NOT_AN_APP.contains(&lower_name.as_str())
+        {
+            return Some(InstantIntent::Open {
+                target: name.to_string(),
+                switch: true,
+            });
+        }
     }
 
     // 4. Scroll patterns (`scroll down`, `scroll up 5`, `scroll down a little`, `scroll down 2 pages`)
@@ -520,12 +749,41 @@ pub fn match_instant(
             .trim_end_matches(" folder")
             .trim();
         let lower_name = name.to_ascii_lowercase();
-        let is_compound_zh = [
-            "的", "里", "中", "并", "然后", "再", "搜索", "搜一下", "查找", "发送", "发给",
-            "点击", "登录", "下载", "播放", "看看", "帮我", "给我", "里面",
-        ]
-        .iter()
-        .any(|kw| name.contains(kw));
+        let exact_known_zh_app = matches!(
+            name,
+            "设置"
+                | "系统设置"
+                | "蓝牙设置"
+                | "网络设置"
+                | "声音设置"
+                | "显示设置"
+                | "应用设置"
+                | "主题设置"
+                | "个性化"
+                | "安全中心"
+                | "windows安全中心"
+                | "Windows安全中心"
+                | "Windows 安全中心"
+                | "防火墙"
+                | "任务管理器"
+                | "文件资源管理器"
+                | "资源管理器"
+                | "截图工具"
+                | "记事本"
+                | "计算器"
+                | "画图"
+        );
+        let is_compound_zh = !exact_known_zh_app
+            && (name.chars().filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c)).count() > 8
+                || [
+                    "的", "里", "中", "并", "然后", "再", "搜索", "搜一下", "查找", "发送", "发给",
+                    "点击", "登录", "下载", "播放", "看看", "帮我", "给我", "里面", "更换", "切换",
+                    "修改", "调整", "设置", "查看", "关闭", "退出", "删除", "新建", "创建", "添加",
+                    "选择", "开启", "禁用", "界面", "页面", "菜单", "按钮", "选项", "模型", "语音",
+                    "声音", "窗口", "标签",
+                ]
+                .iter()
+                .any(|kw| name.contains(kw)));
         if !name.is_empty()
             && !is_compound_zh
             && name.chars().count() <= MAX_OPEN_CHARS.min(60)
@@ -536,7 +794,10 @@ pub fn match_instant(
                 "tab" | "window" | "it" | "this" | "that" | "up" | "new tab" | "a new tab"
             )
         {
-            return Some(InstantIntent::Open(name.to_string()));
+            return Some(InstantIntent::Open {
+                target: name.to_string(),
+                switch: false,
+            });
         }
     }
 
@@ -559,20 +820,60 @@ mod tests {
         );
         assert_eq!(
             match_instant("open github.com/trending", Platform::Macos, None, None, 10.0),
-            Some(InstantIntent::Open("https://github.com/trending".into()))
+            Some(InstantIntent::Open {
+                target: "https://github.com/trending".into(),
+                switch: false,
+            })
         );
         // Simple app open stays fast-path, while compound Chinese multi-step tasks go straight to the AI Vision Planner!
         assert_eq!(
             match_instant("打开qq", Platform::Windows, None, None, 10.0),
-            Some(InstantIntent::Open("qq".into()))
+            Some(InstantIntent::Open {
+                target: "qq".into(),
+                switch: false,
+            })
         );
         assert_eq!(
             match_instant("打开qq的qq邮箱", Platform::Windows, None, None, 10.0),
             None
         );
         assert_eq!(
+            match_instant("打开设置界面更换语音模型", Platform::Windows, None, None, 10.0),
+            None
+        );
+        assert_eq!(
+            match_instant("打开设置", Platform::Windows, None, None, 10.0),
+            Some(InstantIntent::Open {
+                target: "设置".into(),
+                switch: false,
+            })
+        );
+        assert_eq!(
             match_instant("打开 记事本", Platform::Windows, None, None, 10.0),
-            Some(InstantIntent::Open("记事本".into()))
+            Some(InstantIntent::Open {
+                target: "记事本".into(),
+                switch: false,
+            })
+        );
+        assert_eq!(
+            match_instant("switch to Chrome", Platform::Windows, None, None, 10.0),
+            Some(InstantIntent::Open {
+                target: "Chrome".into(),
+                switch: true,
+            })
+        );
+        assert_eq!(
+            match_instant("switch to dark mode", Platform::Windows, None, None, 10.0),
+            None
+        );
+        // Pointer mapping across HiDPI scale
+        assert_eq!(
+            pointer_in_frame(1280.0, 800.0, [0.0, 0.0, 2560.0, 1600.0], [1280, 800]),
+            Some((640, 400))
+        );
+        assert_eq!(
+            pointer_in_frame(3000.0, 800.0, [0.0, 0.0, 2560.0, 1600.0], [1280, 800]),
+            None
         );
         assert_eq!(
             match_instant("again", Platform::Windows, None, Some((5.0, 0, 360)), 10.0),

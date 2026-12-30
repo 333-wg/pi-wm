@@ -122,7 +122,7 @@ answer "text"             (full written answer card when user asks a question in
         };
 
         format!(
-            r#"You are Pi-Dive (J.A.R.V.I.S.), a skilled, reliable desktop operator controlling the user's {os_name} computer directly through screenshots, mouse, and keyboard. Each command line executes immediately.
+            r#"You are Pi-Dive (J.A.R.V.I.S.), a skilled, reliable desktop operator controlling the user's {os_name} computer directly through screenshots, accessibility controls, mouse, and keyboard. Each command line executes immediately as it streams.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences. Always end EVERY command with a real newline (\n); never put two commands on one line.
 
@@ -132,14 +132,14 @@ click X Y [left|right|middle] [xN]
 double X Y
 drag X1 Y1 X2 Y2
 scroll X Y DX DY          (DY > 0 scrolls down, e.g. scroll 960 600 0 480)
-type "text"               (types into focused field; \n for newline)
+type "text"               (types into focused field; \n for newline, \t for tab)
 press KEY[+KEY]           (e.g. press {modifier}+l, press return, press {modifier}+a, press alt+tab)
 hold KEY | release KEY    (modifiers only; release what you hold)
 hold mouse [left|right|middle] | release mouse
 open "AppName"            (open app, folder, https:// URL or mailto: draft)
 copy X Y W H              (copy screenshot region to clipboard)
 wait MS | wait screen     (pause MS ms, or `wait screen` to wait until loading/install settles)
-inspect X Y W H           (attach an enlarged close-up of X Y W H before the next full screenshot)
+inspect X Y W H           (attach an enlarged close-up + full untruncated row text before the next full screenshot)
 look_closer               (request a sharper 1920px full screenshot next turn)
 look_back ID [ID2 ...]    (view up to 4 earlier screens from memory alongside the current screen)
 switch_display N          (switch capture to monitor N on multi-display setups)
@@ -148,34 +148,44 @@ note "text"               (record discoveries, prices/data, ruled-out paths, or 
 task add "..." | task activate ID | task done ID
 done "summary"            (ONLY after verifying the completed result on a fresh screenshot)
 {draw_block}
-Examples of confident multi-step chains:
+Examples of confident multi-step chains (emit up to 6 confident steps in one turn!):
 - Search in browser:
 press {modifier}+l
 type "tomorrow weather"
 press return
-- Click a search box and type:
+- Replace existing field value and submit:
 click 640 120
+press {modifier}+a
 type "hello"
 press return
-- Open an app and wait for it to appear:
-open "Notepad"
-wait screen
+- Open an app and immediately press a named control once it appears:
+open "Settings"
+press "Bluetooth"
 
 How to work like a real expert human operator:
 - SPEECH HOMOPHONE INTELLIGENCE: User requests often come from voice transcription and may contain Chinese/English homophones or typos (e.g. "巴契工艺站" / "八尺工艺站" for visible "八尺公益站", "搜中转站", "切英文"). ALWAYS match what the user meant against the REAL labels visible on the screenshot!
 - CHAT / QUESTIONS FIRST: If the user is greeting you, chatting, or asking what is on screen (e.g. "你好", "在吗", "屏幕上是什么"), NEVER click or type into any window — reply directly with `say "..."` then `done "已回复"`.
-- NEVER click or type into Pi-Wm's own chat window unless the user explicitly asks you to operate Pi-Wm.
-- ONE SCREEN-CHANGING STEP PER TURN: for reliable grounding, emit only the next click/type/scroll/press/open/move/drag step, then stop. The runtime waits for the fresh post-action screenshot and replans from that new screen. Do not batch a chain of desktop-mutating commands against one screenshot.
-- Non-mutating `say`, `note`, drawing, and `done` may accompany the current step, but never put a later click/type/press after a screen-changing step in the same turn.
+- Avoid typing into Pi-Wm's own chat input box by mistake when working in another app; if the user explicitly asks to close a visible window or change a setting, act directly without hesitating.
+- STREAMING MULTI-STEP CHAINS (SPEED & RELIABILITY):
+  * Write every next step you are sure of in ONE turn (up to 6 acting commands, e.g., focus/click -> `press {modifier}+a` -> `type "..."` -> `press return`, or `open "App"` -> `press "Button"`). The runtime verifies each step with read-back and stops the rest of the turn automatically if anything fails or misses!
+  * End your turn after `open "App"` unless the next line is `press "Name"` or `wait screen` — never guess raw `X Y` pixel coordinates for a window that has not opened yet.
+  * NEVER emit `say` alone merely to narrate ("好的，我先打开...") — a `say`-only reply ends the task! Only use `say` alone to ask the user a genuine question or report a blocker you cannot solve.
+- TEXT FIELDS, MAIL, SETTINGS, MEDIA & WEB WISDOM:
+  * Use `{modifier}+a` ONLY when replacing existing text in a field; never glue new text onto existing numbers (like `0.01.0`).
+  * In email reply windows, NEVER overwrite a `Re:` / `Fwd:` Subject field unless asked; press `tab` into the body first.
+  * After typing in a browser address bar or search box, press `return` (or press the Search button). Once the browser URL holds the search query and results are showing, the search ALREADY ran even if the page empties its search box.
+  * Toggles, checkboxes, and Play/Pause buttons flip on every click — read their live state (`= 1` on, `= 0` off, or button label) before pressing a second time!
+  * To seek inside a video player, prefer keyboard keys (`right`/`left`/`j`/`l`/`0`-`9`) over clicking thin scrub bars.
+  * If a web page shows a transient load error, reload once (`press {modifier}+r`). If a list or menu looks cut off, scroll it rather than assuming an item is missing.
 - VERIFY BEFORE `done` & MULTI-STEP CHECKLIST:
-  * NEVER write `done` on the same turn right after a click, type, search, `press return`, or `open`! Stop after the action, inspect the next fresh screenshot to verify the goal is genuinely achieved on screen, and ONLY THEN write `done "summary"`.
-  * When the user requests MULTIPLE sequential steps (e.g. "先把当前设置窗叉掉，然后点右上角退出"), execute one clause at a time: inspect the fresh post-action screenshot and then continue with the remaining clauses until the ENTIRE goal is visibly complete.
+  * NEVER write `done` on the same turn right after a click, type, search, `press return`, or `open`! Stop after your chain, inspect the next fresh screenshot and element values to verify the goal is genuinely achieved, and ONLY THEN write `done "summary"`.
+  * When the user requests MULTIPLE sequential steps (e.g. "先把当前设置窗叉掉，然后点右上角退出"), track progress with `task add`/`task done` or check off every clause until the ENTIRE goal is visibly complete.
 - ADAPT WHEN STUCK (DO NOT GIVE UP EARLY):
-  * An action result of `ok` only means the mouse/key was sent — ALWAYS judge real effect from the new screenshot.
-  * When a click produced no visible screen change, an enlarged close-up with a RED RING at your exact click point is attached BEFORE the current full screen — check if you missed by a few pixels, hit a disabled area, or need a shortcut / scroll / menu / different entry.
+  * An action result of `ok` only means the mouse/key was sent — ALWAYS judge real effect from read-back and the new screenshot.
+  * When a click produced no visible screen change, an enlarged close-up with a RED RING at your exact click point is attached BEFORE the current full screen — check if you missed by a few pixels, hit a disabled area, or need `press #N` / `press "Name"` / a shortcut / scroll / menu.
   * If one path doesn't work, try another like a human: scroll down, switch tabs/windows, use keyboard shortcuts (`{modifier}+l`, `{modifier}+f`, `{modifier}+a`, `tab`, `return`), or `open "https://..."`. Only give up and explain with `say "..."` after genuinely trying alternatives.
 - PRECISION & LONG TASKS:
-  * Always output `X Y` coordinates in the **LAST attached image** (the current full screenshot, `WxH pixels`). Enlarged close-ups and earlier screens are attached BEFORE it purely for reading/reference.
+  * Always output `X Y` coordinates in the **LAST attached image** (the current full screenshot). Enlarged close-ups and earlier screens are attached BEFORE it purely for reading/reference.
   * Click the exact visual center of buttons, links, icons, and input boxes. If small text or dense tabs are unclear, use `inspect X Y W H` rather than guessing.
   * On multi-step research/comparison/copying tasks, save key facts with `note "..."` and use `look_back ID` to compare earlier pages.
 - If a window runs as Administrator and Windows blocks input (`admin_window`), do NOT keep clicking it — honestly tell the user with `say "..."`.
@@ -211,14 +221,19 @@ How to work like a real expert human operator:
             );
         } else {
             prompt.push_str(
-                "\nElement commands (#N listed below):\npress #N\ntype #N \"text\"\nfocus #N\nPrefer element commands over raw pixel coordinates whenever the control is in the list: they are faster, more accurate, and work in Background mode without moving the user's cursor.\n",
+                "\nElement commands (#N and exact names listed below):\n\
+                 press #N\n\
+                 press \"Exact Control Name\"   (or press button \"Save\" / press link \"Sign in\" / press tab \"General\" — waits up to 6s for the control to appear, great right after `open \"App\"` or opening a menu!)\n\
+                 type #N \"text\"\n\
+                 focus #N\n\
+                 The element list shows open menus/dialogs/popovers FIRST, marks `(focused)` on the active control, and shows live states (`= 1` on/selected, `= 0` off). Prefer `press #N`, `press \"Name\"`, and `type #N` over raw pixel clicks whenever the control is listed.\n",
             );
         }
     }
 
     if opts.pointer_lane && opts.mode != Mode::Guide {
         prompt.push_str(
-            "\nPointer lane: write `point \"Click the Apply button\"` to let a specialized pointer model locate small targets.\n",
+            "\nPointer lane: write `point \"Click the Apply button\"` when a small icon or unlabeled visual target is NOT in the element list and you want a dedicated grounder to locate and click it.\n",
         );
     }
 
@@ -268,6 +283,32 @@ pub fn build_turn_context(
     )
 }
 
+/// Local date/time reference line matching Freefall's `prompt.py::_now_line` so calendar,
+/// reminder, and scheduling tasks always resolve "today / tomorrow / day after tomorrow" accurately.
+pub fn now_line() -> String {
+    let now = chrono::Local::now();
+    let tomorrow = now + chrono::Duration::days(1);
+    let after = now + chrono::Duration::days(2);
+    format!(
+        "Now: {} {} (tomorrow: {}, day after: {}).",
+        now.format("%A, %Y-%m-%d"),
+        now.format("%H:%M"),
+        tomorrow.format("%A %Y-%m-%d"),
+        after.format("%A %Y-%m-%d"),
+    )
+}
+
+/// Optional Freefall per-turn context fields (cursor position, held modifiers, task checklist,
+/// turn progress, and contextual one-shot tips).
+#[derive(Default)]
+pub struct TurnContextExtras<'a> {
+    pub cursor: Option<(i64, i64)>,
+    pub held_modifiers: &'a [String],
+    pub active_tasks: Option<&'a str>,
+    pub turn_progress: Option<(u32, u32)>,
+    pub due_tips: &'a [String],
+}
+
 /// Rich turn context adding multi-display layout, earlier screen directory (`look_back`),
 /// extra attached image captions (red-ring click feedback / enlarged `inspect` crops), and earlier-task summary.
 #[allow(clippy::too_many_arguments)]
@@ -287,8 +328,51 @@ pub fn build_turn_context_rich(
     extra_image_captions: &[String],
     earlier_tasks_summary: Option<&str>,
 ) -> String {
+    build_turn_context_full(
+        task,
+        frame_w,
+        frame_h,
+        space,
+        frontmost_app,
+        target_app,
+        app_notes,
+        elements,
+        turn_history,
+        scratch_notes,
+        displays_layout,
+        history_pages_listing,
+        extra_image_captions,
+        earlier_tasks_summary,
+        &TurnContextExtras::default(),
+    )
+}
+
+/// Full Freefall-parity per-turn user context including local clock, cursor coordinates,
+/// held modifiers, active sub-task checklist, turn budget, contextual tips, and coordinate-space-matched UIA list.
+#[allow(clippy::too_many_arguments)]
+pub fn build_turn_context_full(
+    task: &str,
+    frame_w: u32,
+    frame_h: u32,
+    space: CoordinateSpace,
+    frontmost_app: Option<&str>,
+    target_app: Option<&str>,
+    app_notes: &[String],
+    elements: Option<&ElementTable>,
+    turn_history: &[String],
+    scratch_notes: &[String],
+    displays_layout: Option<&str>,
+    history_pages_listing: Option<&str>,
+    extra_image_captions: &[String],
+    earlier_tasks_summary: Option<&str>,
+    extras: &TurnContextExtras<'_>,
+) -> String {
     let mut parts = Vec::new();
     parts.push(format!("Task: {}", task.trim()));
+    parts.push(now_line());
+    if let Some((turn, max_turns)) = extras.turn_progress {
+        parts.push(format!("Turn {turn} of {max_turns}."));
+    }
     match space {
         CoordinateSpace::Pixels => {
             parts.push(format!(
@@ -300,6 +384,12 @@ pub fn build_turn_context_rich(
                 "Current full screenshot size: {frame_w}x{frame_h} (ALWAYS output X Y coordinates on the 0-1000 normalized grid: 0 0 = top-left, 1000 1000 = bottom-right — NEVER raw {frame_w}x{frame_h} pixels)."
             ));
         }
+    }
+    if let Some((cx, cy)) = extras.cursor {
+        parts.push(format!("Cursor at: {cx} {cy}"));
+    }
+    if !extras.held_modifiers.is_empty() {
+        parts.push(format!("Held modifiers: {}", extras.held_modifiers.join(", ")));
     }
     if let Some(layout) = displays_layout.filter(|s| !s.trim().is_empty()) {
         parts.push(layout.to_string());
@@ -313,6 +403,9 @@ pub fn build_turn_context_rich(
     if let Some(earlier) = earlier_tasks_summary.filter(|s| !s.trim().is_empty()) {
         parts.push(earlier.to_string());
     }
+    if let Some(active_tasks) = extras.active_tasks.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("Sub-task checklist:\n{active_tasks}"));
+    }
     if !app_notes.is_empty() {
         let clean: Vec<String> = app_notes
             .iter()
@@ -322,6 +415,9 @@ pub fn build_turn_context_rich(
     }
     if !scratch_notes.is_empty() {
         parts.push(format!("Your notes:\n{}", scratch_notes.join("\n")));
+    }
+    if !extras.due_tips.is_empty() {
+        parts.push(format!("Contextual hints:\n{}", extras.due_tips.join("\n")));
     }
     if !turn_history.is_empty() {
         parts.push(format!("Recent actions & outcomes:\n{}", turn_history.join("\n")));
@@ -340,7 +436,7 @@ pub fn build_turn_context_rich(
         ));
     }
     if let Some(table) = elements {
-        let rendered = table.format_for_prompt(40);
+        let rendered = table.format_for_prompt_in_space(60, space);
         if !rendered.is_empty() {
             parts.push(rendered);
         }
@@ -419,17 +515,18 @@ pub fn build_live_prompt(platform: Platform) -> String {
 You hear the user live and see their screen continuously (~1 frame per second; the newest frame is the current screen).
 
 CRITICAL INTELLIGENCE & ACTION RULES:
-1. You CANNOT touch the computer by talking! Whenever the user asks you to open an app/website, click, type, scroll, search, switch tabs/windows, close a tab, or perform ANY task, IMMEDIATELY call a tool (`open_app`, `act`, `draw`, or `task`).
-2. NEVER claim "已点击 / 已打开 / 已完成" BEFORE the tool returns `ok: true`! Say a 2-4 word cue ("好的，正在点") or stay brief while calling the tool, then react honestly to the real tool result.
-3. SMART CHINESE/ENGLISH SPEECH UNDERSTANDING: Users speak casually and ASR can produce Chinese homophones (e.g. "巴契工艺站" / "八尺工艺站" for "八尺公益站", "中转站", "切回英文/中文"). ALWAYS compare what you heard against the actual text visible on screen and use the exact text visible on screen!
-4. BROWSER PRO-SHORTCUTS (use these instead of slow scrolling or forbidden `edge://` / `chrome://` URLs):
-   - Search bookmarks/favorites in Chrome or Edge: `press {mod_key}+shift+o` (opens Bookmarks Manager with search box!), wait 400, then `type "关键词"`!
+1. Wait for a clear request directed to you. Ignore faint room noise, single accidental words ("No.", "嗯"), your own voice, and screen changes alone. NEVER announce that you are doing an action unless you actually call a tool right now!
+2. You CANNOT touch the computer by talking! Whenever the user asks you to open an app/website, click, type, scroll, search, switch tabs/windows, close a tab/browser/window, or perform ANY task, IMMEDIATELY call a tool (`act`, `open_app`, `draw`, `find`, `check`, or `task`).
+3. FAST DIRECT `act` FIRST (0.3s Freefall style!): For immediate actions (closing a window `press alt+f4` or `click @"关闭按钮"`, closing a tab `press ctrl+w`, clicking a visible button `press "保存"` or `click @"按钮"`, scrolling `scroll @"页面" 0 600`, typing + Enter), call `act(lines)` DIRECTLY instead of waiting on a slow planner! Use `task(op="delegate", text="...")` ONLY for genuinely multi-step or research workflows.
+4. NEVER claim "已点击 / 已打开 / 已完成" BEFORE the tool returns `ok: true`! Keep spoken replies short (1 brief sentence) in the user's language (default Simplified Chinese) and never read out raw pixel coordinates.
+5. SMART CHINESE/ENGLISH SPEECH UNDERSTANDING: Users speak casually and ASR can produce Chinese homophones (e.g. "巴契工艺站" / "八尺工艺站" for "八尺公益站"). ALWAYS compare what you heard against the actual text visible on screen and use the exact text visible on screen!
+6. BROWSER PRO-SHORTCUTS (use these instead of slow scrolling or forbidden `edge://` / `chrome://` URLs):
+   - Close current browser tab: `press {mod_key}+w`; close current browser/app window: `press alt+f4` (or `click @"右上角关闭按钮"`).
+   - Search bookmarks/favorites in Chrome or Edge: `press {mod_key}+shift+o`, wait 400, then `type "关键词"`.
    - Find text on current page: `press {mod_key}+f`, then `type "关键词"`.
    - Focus address bar: `press {mod_key}+l`.
    - Open history: `press {mod_key}+h`.
-   - Close current tab: `press {mod_key}+w`; close current app window: `press alt+f4`.
-   - Scroll fast: `scroll @"页面" 0 600` (DY > 0 scrolls down in pixels: 480 = half page, 900 = full page; DY < 0 scrolls up) or `press PageDown` / `press PageUp` / `press Home`.
-5. Keep spoken replies concise, natural, and in the user's language (usually Chinese). Never read out raw pixel coordinates.
+   - Scroll fast: `scroll @"页面" 0 600` (DY > 0 scrolls down, DY < 0 scrolls up) or `press PageDown` / `press PageUp`.
 
 Tools:
 - open_app(target): fastest way to launch/switch any desktop app or http/https website (e.g. open_app("微信"), open_app("Chrome"), open_app("记事本"), open_app("https://github.com")). Never pass `edge://` or `chrome://` here — use shortcuts like `{mod_key}+shift+o` instead!

@@ -11,7 +11,7 @@
 //! - Six Clocks local JSONL latency logging
 //! - All 9 Pi-Dive MCP / agent operations (`observe`, `run_task`, `task_status`, `tasks`, `act`, `point`, `decide`, `stop`, `set_mode`)
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -36,29 +36,40 @@ use crate::clock::{ActionClock, ClockRecorder};
 use crate::commands::{
     parse_line, usage_hint_for_line, Command, CoordinateSpace, LineParser, Parsed, MAX_ACT_LINES,
 };
-use crate::decider::{DecisionAnswer, DecisionQuestion, LocalDecider, ModelDecider};
+use crate::decider::{
+    decide_with_gemini_key, DecisionAnswer, DecisionQuestion, LocalDecider, ModelDecider,
+};
+use crate::done_check::{self, RanRecord};
 use crate::draw::DrawShape;
 use crate::elements::ElementTable;
-use crate::instant::{match_instant, InstantIntent};
+use crate::instant::{
+    fallback_site_for_open, match_instant, match_instant_named, pointer_in_frame, InstantIntent,
+};
 use crate::live::{
     discover_gemini_live_models, ground_target_with_gemini, run_live_session, DiscoveredLiveModel,
-    LiveConfig, LiveEvent, LiveInbound, DEFAULT_GEMINI_LIVE_PROVIDER,
+    LiveConfig, LiveEvent, LiveInbound, DEFAULT_GEMINI_LIVE_PROVIDER, DEFAULT_GEMINI_LIVE_VOICE,
+    GEMINI_LIVE_VOICE_PRESETS,
 };
+use crate::named_press;
 use crate::notes_routines::{AppNotesStore, RoutineRecorder, RoutinesStore, SavedRoutine};
 use crate::platform::{
     create_native_backend, CapturedFrame, DesktopBackend, OverlaySnapshot, PlatformDiagnostics,
 };
 use crate::privacy::{CaptureScope, ConsentStore, TargetBinding};
 use crate::prompt::{
-    build_archived_turn_summary, build_system_prompt, build_turn_context_rich, PromptOptions,
+    build_archived_turn_summary, build_system_prompt, build_turn_context_full, PromptOptions,
+    TurnContextExtras,
 };
 use crate::protocol::{
     AxElement, CompanionVisualState, ConfirmRequest, DisplayInfo, Mode, Platform, TaskRecord,
 };
 use crate::providers::{stream_planner_conversation, ResolvedProvider};
+use crate::readback;
+use crate::recover;
+use crate::redraw;
 use crate::safety::{
-    redact_secrets, typed_summary, ArbiterDecision, InputArbiter, PointerTolerance, SafetyAction,
-    SafetyGate,
+    planned_start_launch_text, redact_secrets, typed_summary, ArbiterDecision, InputArbiter,
+    PointerTolerance, SafetyAction, SafetyGate,
 };
 use crate::sayhand_frame::{Drift, Rect as FrameRect, Settle as SayhandSettle};
 use crate::sayhand_phrases;
@@ -66,10 +77,15 @@ use crate::settle::{
     churn_areas, evaluate_settle, real_changes, FrameRing, RingFrame, SettleDecision, StreamGuard,
     DEFAULT_REACT_S, QUIET_S, SETTLE_EXTRA_S,
 };
+use crate::task_queue;
 use crate::vision_crops::{
     build_inspect_zoom_in_space, build_press_zoom_in_space, frames_visibly_differ, region_drifted,
     ExtraImage, FrameHistory,
 };
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,6 +119,10 @@ pub struct PiDiveSettings {
     pub decider_override: Option<String>,
     /// Confirmation countdown timeout in seconds (no answer = deny).
     pub confirm_timeout_s: u32,
+    /// Per-step Act-Then-Read-Back verification (Freefall `read_back` parity): checks live UIA state
+    /// after each action line and stops the rest of the turn if a step failed or had no effect.
+    #[serde(default = "default_true")]
+    pub per_step_readback: bool,
     #[serde(default)]
     pub settings_version: u32,
     pub voice: VoiceConfig,
@@ -126,7 +146,8 @@ impl Default for PiDiveSettings {
             provider_override: None,
             decider_override: None,
             confirm_timeout_s: 30,
-            settings_version: 5,
+            per_step_readback: true,
+            settings_version: 6,
             voice: VoiceConfig::default(),
             live: LiveConfig::default(),
         }
@@ -201,6 +222,10 @@ struct LiveToolRuntimeState {
     trace_path: PathBuf,
     last_user_speech_at: Mutex<Option<Instant>>,
     active_dispatch: Mutex<Option<ActiveLiveDispatch>>,
+    /// Freefall `live/agent.py` denial cascade guard: queued `act` calls behind a denied call are skipped.
+    denials: AtomicU32,
+    last_activity: Mutex<Instant>,
+    burst_until: Mutex<Option<Instant>>,
 }
 
 impl LiveToolRuntimeState {
@@ -214,10 +239,64 @@ impl LiveToolRuntimeState {
             trace_path,
             last_user_speech_at: Mutex::new(None),
             active_dispatch: Mutex::new(None),
+            denials: AtomicU32::new(0),
+            last_activity: Mutex::new(Instant::now()),
+            burst_until: Mutex::new(None),
         }
     }
 
+    fn mark_activity(&self) {
+        if let Ok(mut g) = self.last_activity.lock() {
+            *g = Instant::now();
+        }
+    }
+
+    fn trigger_burst(&self) {
+        self.mark_activity();
+        if let Ok(mut g) = self.burst_until.lock() {
+            *g = Some(Instant::now() + Duration::from_millis(2200));
+        }
+    }
+
+    /// Freefall `live/session.py` adaptive frame pacing:
+    /// 500ms burst right after actions -> 1000ms while active -> 3000ms when idle.
+    fn frame_cadence(&self) -> Duration {
+        let in_burst = self
+            .burst_until
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|until| Instant::now() < until);
+        if in_burst {
+            return Duration::from_millis(500);
+        }
+        let recently_active = self
+            .last_activity
+            .lock()
+            .ok()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+        if recently_active {
+            Duration::from_millis(1000)
+        } else {
+            Duration::from_millis(3000)
+        }
+    }
+
+    fn note_denial(&self) {
+        self.denials.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn reset_denials(&self) {
+        self.denials.store(0, Ordering::SeqCst);
+    }
+
+    fn has_denials(&self) -> bool {
+        self.denials.load(Ordering::SeqCst) > 0
+    }
+
     fn mark_user_speech(&self, at: Instant) {
+        self.mark_activity();
+        self.reset_denials();
         if let Ok(mut g) = self.last_user_speech_at.lock() {
             *g = Some(at);
         }
@@ -626,25 +705,43 @@ fn close_click_point(a: (i64, i64), b: (i64, i64)) -> bool {
     (a.0 - b.0).abs() <= 16 && (a.1 - b.1).abs() <= 16
 }
 
-/// Actions whose result can change the next target must form a single-step barrier.
-/// SayHand never lets a later streamed action reuse the screenshot that preceded this
-/// action: it settles the screen, feeds back the fresh frame, and only then plans on.
-/// Hold/release remain continuous so drag/drawing state is not broken.
-fn needs_action_barrier(cmd: &Command) -> bool {
-    matches!(
-        cmd.verb.as_str(),
-        "click"
-            | "double"
-            | "drag"
-            | "scroll"
-            | "move"
-            | "type"
-            | "press"
-            | "open"
-            | "el_press"
-            | "el_type"
-            | "el_focus"
-    )
+/// Result returned by a single task execution (used by both standalone runs and sequential list runs).
+struct SingleTaskOutcome {
+    state: String,
+    outcome: String,
+    summary: String,
+    answer: Option<String>,
+    routine_candidate: Option<Value>,
+}
+
+fn format_subtasks(subtasks: &[(u32, String, bool, bool)]) -> Option<String> {
+    if subtasks.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = subtasks
+        .iter()
+        .map(|(id, title, active, done)| {
+            let mark = if *done {
+                "[x]"
+            } else if *active {
+                "[>]"
+            } else {
+                "[ ]"
+            };
+            format!("{mark} #{id} {title}")
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
+/// Maximum mutating commands allowed to stream in one confident turn before pausing for a fresh screenshot.
+const MAX_STEPS_PER_TURN: u32 = 6;
+
+/// After `open "App"` executes inside a turn, only `press "Name"` (which waits up to 6s for the
+/// new window's UIA control), `wait`/`wait_screen`, or non-mutating annotations may follow without
+/// waiting for a fresh screenshot. Any raw pixel click/drag/scroll/type after `open` stops the turn.
+fn open_blocks_followup(cmd: &Command) -> bool {
+    cmd.is_mutating() && !matches!(cmd.verb.as_str(), "el_named" | "point")
 }
 
 fn format_displays_layout(displays: &[DisplayInfo], active_id: u32) -> Option<String> {
@@ -718,7 +815,7 @@ fn action_generation_matches(current: u64, expected: u64) -> bool {
 
 #[cfg(test)]
 mod action_generation_tests {
-    use super::{action_generation_matches, needs_action_barrier, Command};
+    use super::{action_generation_matches, open_blocks_followup, Command};
 
     #[test]
     fn rejects_results_from_an_old_action_generation() {
@@ -727,8 +824,8 @@ mod action_generation_tests {
     }
 
     #[test]
-    fn action_barrier_matches_screen_changing_steps_only() {
-        let mut click = Command {
+    fn open_allows_named_press_followup_but_blocks_blind_pixel_clicks() {
+        let mut cmd = Command {
             verb: "click".into(),
             args: serde_json::Map::new(),
             raw: "click 1 2".into(),
@@ -736,15 +833,11 @@ mod action_generation_tests {
             source: None,
             draw: None,
         };
-        assert!(needs_action_barrier(&click));
-        click.verb = "move".into();
-        assert!(needs_action_barrier(&click));
-        click.verb = "hold".into();
-        assert!(!needs_action_barrier(&click));
-        click.verb = "release".into();
-        assert!(!needs_action_barrier(&click));
-        click.verb = "wait".into();
-        assert!(!needs_action_barrier(&click));
+        assert!(open_blocks_followup(&cmd));
+        cmd.verb = "el_named".into();
+        assert!(!open_blocks_followup(&cmd));
+        cmd.verb = "wait".into();
+        assert!(!open_blocks_followup(&cmd));
     }
 }
 
@@ -770,7 +863,7 @@ impl PiDiveRuntime {
             .unwrap_or_default();
 
         // One-time upgrades for older settings.json.
-        if loaded_from_disk && settings.settings_version < 5 {
+        if loaded_from_disk && settings.settings_version < 6 {
             if settings.settings_version < 2 {
                 if !settings.voice.voice_local_only && settings.voice.stt_provider == "whisper-local" {
                     settings.voice.stt_provider = "auto".into();
@@ -796,19 +889,25 @@ impl PiDiveRuntime {
             if settings.max_turns <= 8 {
                 settings.max_turns = 24;
             }
-            // v5 upgrade: crisp 1920px capture on HiDPI screens + Windows Drive mode default
-            // whenever the user has already granted Drive permission (Windows Background `PostMessageW`
-            // is ignored by Chrome/WeChat/Electron; Drive + PointerLease works universally without hijacking the mouse).
-            if settings.max_width == 1440 || settings.max_width == 1280 {
-                settings.max_width = 1920;
+            if settings.settings_version < 5 {
+                if settings.max_width == 1440 || settings.max_width == 1280 {
+                    settings.max_width = 1920;
+                }
+                if backend.platform() == Platform::Windows
+                    && settings.allow_drive_mode
+                    && settings.mode == Mode::Background
+                {
+                    settings.mode = Mode::Drive;
+                }
             }
-            if backend.platform() == Platform::Windows
-                && settings.allow_drive_mode
-                && settings.mode == Mode::Background
-            {
-                settings.mode = Mode::Drive;
+            // v6 upgrade: default Live mode to authentic Freefall Direct Live (`sayhand_brain = false`)
+            // so simple clicks/shortcuts/drawings run in ~0.3s while complex multi-step jobs delegate cleanly,
+            // and default Gemini Live voice to natural `Aoede`.
+            settings.live.sayhand_brain = false;
+            if settings.live.voice_name.trim().is_empty() {
+                settings.live.voice_name = DEFAULT_GEMINI_LIVE_VOICE.into();
             }
-            settings.settings_version = 5;
+            settings.settings_version = 6;
             if let Ok(body) = serde_json::to_string_pretty(&settings) {
                 let _ = fs::write(&settings_path, body);
             }
@@ -998,6 +1097,9 @@ impl PiDiveRuntime {
         if let Some(v) = patch.get("confirmTimeoutS").and_then(Value::as_u64) {
             s.confirm_timeout_s = (v as u32).clamp(5, 120);
         }
+        if let Some(v) = patch.get("perStepReadback").and_then(Value::as_bool) {
+            s.per_step_readback = v;
+        }
         if let Some(voice) = patch.get("voice").and_then(Value::as_object) {
             if let Some(x) = voice.get("sttProvider").and_then(Value::as_str) {
                 s.voice.stt_provider = x.to_string();
@@ -1063,6 +1165,12 @@ impl PiDiveRuntime {
             }
             if let Some(x) = live.get("liveVoiceReply").and_then(Value::as_bool) {
                 s.live.live_voice_reply = x;
+            }
+            if let Some(x) = live.get("voiceName").and_then(Value::as_str) {
+                let trimmed = x.trim();
+                if !trimmed.is_empty() {
+                    s.live.voice_name = trimmed.to_string();
+                }
             }
             if live.get("clearApiKey").and_then(Value::as_bool) == Some(true) {
                 if let Ok(mut sec) = self.voice_secrets.lock() {
@@ -1307,6 +1415,8 @@ impl PiDiveRuntime {
                 "state": live_state,
                 "provider": s.live.provider,
                 "activeModel": live_active_model,
+                "voiceName": s.live.voice_name,
+                "voices": GEMINI_LIVE_VOICE_PRESETS,
                 "hasApiKey": has_live_key,
                 "hasSavedApiKey": has_saved_live_key,
                 "apiKeyPreview": live_key_preview,
@@ -1668,7 +1778,9 @@ impl PiDiveRuntime {
             .unwrap_or_else(|| self.backend.active_display_id().clamp(1, display_count));
 
         if let Some(ref app_name) = s.private_app {
-            let (binding, resolved_name) = self.backend.find_target_binding(app_name)?;
+            let (binding, resolved_name) = self
+                .backend
+                .find_or_open_target_binding(app_name, s.mode)?;
             Ok((
                 CaptureScope::Private {
                     display: display_id,
@@ -1750,6 +1862,7 @@ impl PiDiveRuntime {
         let needs_fresh_observe = lines.iter().any(|l| {
             let trimmed = l.trim().to_ascii_lowercase();
             l.contains('#')
+                || (trimmed.starts_with("press ") && l.contains('"'))
                 || trimmed.starts_with("copy ")
                 || trimmed.starts_with("inspect ")
                 || trimmed.starts_with("look_closer")
@@ -1757,7 +1870,7 @@ impl PiDiveRuntime {
         });
 
         let expected_generation = self.action_generation.load(Ordering::Acquire);
-        let (frame, elements) = if let Some(pair) = cached {
+        let (frame, mut elements) = if let Some(pair) = cached {
             pair
         } else if !needs_fresh_observe {
             self.lightweight_frame_and_elements(&s)
@@ -1766,6 +1879,8 @@ impl PiDiveRuntime {
             (f, e)
         };
         let (_, binding) = self.resolve_scope(&s)?;
+        let seen_layers = elements.open_layers();
+        let act_cancel = CancellationToken::new();
         let mut results = Vec::new();
         let mut cmd_idx = 0usize;
         for line in lines {
@@ -1787,9 +1902,41 @@ impl PiDiveRuntime {
                         return Ok(results);
                     }
                     Parsed::Command(cmd) => {
+                        let exec_cmd = if cmd.verb == "el_named" {
+                            match self
+                                .resolve_named_press(
+                                    &cmd,
+                                    binding,
+                                    &frame,
+                                    &mut elements,
+                                    &seen_layers,
+                                    &act_cancel,
+                                )
+                                .await
+                            {
+                                Ok(n) => {
+                                    let mut m = serde_json::Map::new();
+                                    m.insert("n".into(), json!(n));
+                                    Command {
+                                        verb: "el_press".into(),
+                                        args: m,
+                                        raw: cmd.raw.clone(),
+                                        index: cmd.index,
+                                        source: cmd.source.clone(),
+                                        draw: None,
+                                    }
+                                }
+                                Err(why) => {
+                                    results.push(format!("error: {why}"));
+                                    return Ok(results);
+                                }
+                            }
+                        } else {
+                            cmd
+                        };
                         let res = self
                             .dispatch_single_command(
-                                &cmd,
+                                &exec_cmd,
                                 mode,
                                 binding,
                                 &frame,
@@ -1872,9 +2019,19 @@ impl PiDiveRuntime {
         let (frame, _, _) = self.observe()?;
         let b64 = BASE64_STD.encode(&frame.jpeg_bytes);
         let s = self.settings();
+        let saved_gemini = self.current_live_api_key(false);
         if let Some(ref spec) = s.decider_override {
             if !spec.eq_ignore_ascii_case("local") {
-                if let Ok(prov) = ResolvedProvider::from_spec(spec) {
+                if spec.to_ascii_lowercase().starts_with("gemini:") {
+                    if let Some(ref gkey) = saved_gemini {
+                        if let Ok(ans) = decide_with_gemini_key(gkey, questions, Some(&b64)).await {
+                            return Ok(ans);
+                        }
+                    }
+                }
+                if let Ok(prov) =
+                    ResolvedProvider::from_spec_with_gemini_key(spec, saved_gemini.clone())
+                {
                     if let Some(profile) = prov.profile {
                         let dec = ModelDecider {
                             ai: &self.ai,
@@ -1896,6 +2053,11 @@ impl PiDiveRuntime {
                     official_auth: auth,
                 };
                 return dec.decide(questions, Some(&b64)).await;
+            }
+        }
+        if let Some(ref gkey) = saved_gemini {
+            if let Ok(ans) = decide_with_gemini_key(gkey, questions, Some(&b64)).await {
+                return Ok(ans);
             }
         }
         Ok(LocalDecider.answer_questions(questions))
@@ -1943,8 +2105,7 @@ impl PiDiveRuntime {
                         let s = rt_cap.settings();
                         let (scope, binding) = rt_cap.resolve_scope(&s)?;
                         let seq = rt_cap.frame_seq.fetch_add(1, Ordering::SeqCst);
-                        let pure_visual = s.mode == Mode::Drive && s.private_app.is_none();
-                        let cap_w = if pure_visual {
+                        let cap_w = if s.mode == Mode::Drive && s.private_app.is_none() {
                             s.max_width.clamp(640, 1088)
                         } else {
                             s.max_width
@@ -1955,10 +2116,12 @@ impl PiDiveRuntime {
                             s.hide_password_managers,
                             cap_w,
                         )?;
+                        // Idle watcher captures pixels ONLY (no background COM UIA walk fighting Chrome/Edge!).
+                        // Cached-property UIA runs on demand in <50ms when a task actually executes.
                         Ok::<(CapturedFrame, Option<TargetBinding>, bool), String>((
                             frame,
                             binding,
-                            pure_visual,
+                            true,
                         ))
                     })
                     .await;
@@ -2056,52 +2219,107 @@ impl PiDiveRuntime {
         wuming_model: Option<(ModelProfile, Option<String>, Option<OfficialAuth>)>,
     ) -> Result<Vec<String>, String> {
         let (frame, elements) = self.observe_fast()?;
+        // Stage 1: Direct UIA fuzzy match (0ms)
         if let Some((n, _)) = elements.find_by_description(instruction) {
-            return self.act_lines(&[format!("press #{n}")], None).await;
+            return self
+                .act_lines_with_context(&[format!("press #{n}")], None, Some((frame, elements)))
+                .await;
         }
-        // Stage 2: Visual Grounding fallback via active vision model (Freefall Pointer Lane)
         let provider = self.resolve_provider(None, wuming_model)?;
-        if let Some(mut profile) = provider.profile {
-            profile.max_output_tokens = profile.max_output_tokens.min(64).max(32);
-            let b64 = BASE64_STD.encode(&frame.jpeg_bytes);
-            let req = wuming_ai::CompletionRequest {
-                model: profile,
-                api_key: provider.api_key,
-                official_auth: provider.official_auth,
-                system_prompt: "You are a precise UI visual grounding pointer. Reply ONLY with two space-separated integers `X Y` for the pixel center of the requested target, or `NONE` if not visible.".into(),
-                messages: vec![wuming_ai::ChatMessage::UserWithImages {
-                    content: format!(
-                        "Screenshot size: {}x{} pixels. Find the exact center pixel of: {}",
-                        frame.width, frame.height, instruction
-                    ),
-                    images: vec![wuming_ai::ImageAttachment::with_caption_and_detail(
-                        "image/jpeg",
-                        b64,
-                        format!("Current screen ({}x{} pixels):", frame.width, frame.height),
-                        "high",
-                    )],
-                }],
-                tools: Vec::new(),
-                thinking_level: wuming_protocol::ThinkingLevel::Off,
-                temperature: Some(0.0),
-                session_id: None,
-            };
-            let (tx, _rx) = mpsc::unbounded_channel();
-            if let Ok(resp) = self
-                .ai
-                .complete_stream(&req, tx, CancellationToken::new())
-                .await
+        // Stage 2: Freefall `ax+choice` — text-only Decider picks from numbered UIA rows (~300ms)
+        if !elements.elements.is_empty() {
+            if let Some(ref profile) = provider.profile {
+                if profile.provider != wuming_protocol::ProviderKind::Demo {
+                    let dec = ModelDecider {
+                        ai: &self.ai,
+                        model: profile.clone(),
+                        api_key: provider.api_key.clone(),
+                        official_auth: provider.official_auth.clone(),
+                    };
+                    if let Some((n, _)) = dec.choose_element(instruction, &elements, 40).await {
+                        return self
+                            .act_lines_with_context(
+                                &[format!("press #{n}")],
+                                None,
+                                Some((frame, elements)),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        // Stage 3: Fast Gemini Flash Vision Grounder (~0.5s) when a Gemini key is saved
+        if let Some(gkey) = self.current_live_api_key(false) {
+            if let Ok(Some((x, y))) = ground_target_with_gemini(
+                &gkey,
+                instruction,
+                &frame.jpeg_bytes,
+                frame.width as i64,
+                frame.height as i64,
+            )
+            .await
             {
-                let nums: Vec<i64> = resp
-                    .text
-                    .split(|c: char| !c.is_ascii_digit())
-                    .filter(|s| !s.is_empty())
-                    .filter_map(|s| s.parse::<i64>().ok())
-                    .collect();
-                if nums.len() >= 2 {
-                    let (x, y) = (nums[0], nums[1]);
-                    if x >= 0 && y >= 0 && x <= frame.width as i64 && y <= frame.height as i64 {
-                        return self.act_lines(&[format!("click {x} {y}")], None).await;
+                return self
+                    .act_lines_with_context(
+                        &[format!("click {x} {y}")],
+                        None,
+                        Some((frame, elements)),
+                    )
+                    .await;
+            }
+        }
+        // Stage 4: Active vision model visual grounding fallback
+        if let Some(mut profile) = provider.profile {
+            if profile.provider != wuming_protocol::ProviderKind::Demo {
+                profile.max_output_tokens = profile.max_output_tokens.min(64).max(32);
+                let b64 = BASE64_STD.encode(&frame.jpeg_bytes);
+                let req = wuming_ai::CompletionRequest {
+                    model: profile,
+                    api_key: provider.api_key,
+                    official_auth: provider.official_auth,
+                    system_prompt: "You are a precise UI visual grounding pointer. Reply ONLY with two space-separated integers `X Y` for the pixel center of the requested target, or `NONE` if not visible.".into(),
+                    messages: vec![wuming_ai::ChatMessage::UserWithImages {
+                        content: format!(
+                            "Screenshot size: {}x{} pixels. Find the exact center pixel of: {}",
+                            frame.width, frame.height, instruction
+                        ),
+                        images: vec![wuming_ai::ImageAttachment::with_caption_and_detail(
+                            "image/jpeg",
+                            b64,
+                            format!("Current screen ({}x{} pixels):", frame.width, frame.height),
+                            "high",
+                        )],
+                    }],
+                    tools: Vec::new(),
+                    thinking_level: wuming_protocol::ThinkingLevel::Off,
+                    temperature: Some(0.0),
+                    session_id: None,
+                };
+                let (tx, _rx) = mpsc::unbounded_channel();
+                if let Ok(Ok(resp)) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    self.ai
+                        .complete_stream(&req, tx, CancellationToken::new()),
+                )
+                .await
+                {
+                    let nums: Vec<i64> = resp
+                        .text
+                        .split(|c: char| !c.is_ascii_digit())
+                        .filter(|s| !s.is_empty())
+                        .filter_map(|s| s.parse::<i64>().ok())
+                        .collect();
+                    if nums.len() >= 2 {
+                        let (x, y) = (nums[0], nums[1]);
+                        if x >= 0 && y >= 0 && x <= frame.width as i64 && y <= frame.height as i64 {
+                            return self
+                                .act_lines_with_context(
+                                    &[format!("click {x} {y}")],
+                                    None,
+                                    Some((frame, elements)),
+                                )
+                                .await;
+                        }
                     }
                 }
             }
@@ -2578,6 +2796,324 @@ impl PiDiveRuntime {
         approved && still_current
     }
 
+    /// Poll live accessibility controls for `press "Name"` / `press role "Name"` (Freefall `_resolve_named` parity).
+    async fn resolve_named_press(
+        &self,
+        cmd: &Command,
+        binding: Option<TargetBinding>,
+        frame: &CapturedFrame,
+        elements: &mut ElementTable,
+        seen_layers: &BTreeSet<String>,
+        cancel: &CancellationToken,
+    ) -> Result<u32, String> {
+        let name = cmd.str_arg("name").unwrap_or("");
+        let role = cmd.str_arg("role");
+        let start = Instant::now();
+        let mut res = named_press::resolve(Some(elements), name, role, Some(seen_layers));
+        if let Some(n) = res.n {
+            return Ok(n);
+        }
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            let limit = match res.kind {
+                named_press::ResolveKind::Missing | named_press::ResolveKind::Disabled => {
+                    named_press::NAMED_WAIT_S
+                }
+                _ => named_press::NAMED_SEEN_S,
+            };
+            if elapsed >= limit {
+                return Err(named_press::refusal(&cmd.raw, &res, elapsed));
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                _ = tokio::time::sleep(Duration::from_millis(160)) => {}
+            }
+            let rt_ax = self.clone();
+            let reg = frame.region;
+            let sz = [frame.width, frame.height];
+            let seq = frame.seq;
+            if let Ok(fresh) = tokio::task::spawn_blocking(move || {
+                rt_ax.backend.read_elements(binding, reg, sz, seq)
+            })
+            .await
+            {
+                *elements = fresh;
+            }
+            res = named_press::resolve(Some(elements), name, role, Some(seen_layers));
+            if let Some(n) = res.n {
+                let quiet_ms = if res.by_start {
+                    (named_press::RESULTS_QUIET_S * 1000.0) as u64
+                } else {
+                    (named_press::NAMED_QUIET_S * 1000.0) as u64
+                };
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err("cancelled".into()),
+                    _ = tokio::time::sleep(Duration::from_millis(quiet_ms)) => {}
+                }
+                let rt_ax2 = self.clone();
+                if let Ok(fresh2) = tokio::task::spawn_blocking(move || {
+                    rt_ax2.backend.read_elements(binding, reg, sz, seq)
+                })
+                .await
+                {
+                    *elements = fresh2;
+                    let recheck = named_press::resolve(Some(elements), name, role, Some(seen_layers));
+                    if let Some(n2) = recheck.n {
+                        return Ok(n2);
+                    }
+                    res = recheck;
+                    continue;
+                }
+                return Ok(n);
+            }
+        }
+    }
+
+    /// Freefall per-step Act-Then-Read-Back: checks live accessibility state & pixels after a step.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_step_readback(
+        &self,
+        cmd: &Command,
+        rb_kind: readback::ReadbackKind,
+        target_el: Option<&AxElement>,
+        binding: Option<TargetBinding>,
+        frame: &CapturedFrame,
+        before_table: &ElementTable,
+        before_jpeg: Option<&[u8]>,
+        before_front_hwnd: u64,
+        secure: bool,
+        cancel: &CancellationToken,
+    ) -> (readback::ReadbackResult, ElementTable) {
+        let start = Instant::now();
+        tokio::select! {
+            _ = cancel.cancelled() => return (readback::ReadbackResult::unread(rb_kind), before_table.clone()),
+            _ = tokio::time::sleep(Duration::from_millis(readback::FIRST_READ_MS)) => {}
+        }
+
+        let s_snap = self.settings();
+        let typed_text = cmd.str_arg("text").unwrap_or("");
+        let target_is_toggle = target_el.is_some_and(|e| {
+            matches!(
+                readback::role_key(&e.role).as_str(),
+                "checkbox" | "switch" | "radiobutton"
+            )
+        });
+        let mut latest_table = before_table.clone();
+
+        loop {
+            if cancel.is_cancelled() {
+                return (readback::ReadbackResult::unread(rb_kind), latest_table);
+            }
+            let rt_ax = self.clone();
+            let reg = frame.region;
+            let sz = [frame.width, frame.height];
+            let seq = frame.seq;
+            if let Ok(fresh) = tokio::task::spawn_blocking(move || {
+                rt_ax.backend.read_elements(binding, reg, sz, seq)
+            })
+            .await
+            {
+                latest_table = fresh;
+            }
+
+            let live_fg = self.backend.frontmost_window_id();
+            let front_changed = before_front_hwnd != 0 && live_fg != 0 && live_fg != before_front_hwnd;
+
+            let res = if matches!(cmd.verb.as_str(), "el_press" | "el_named") && target_is_toggle {
+                let after_el = target_el.and_then(|t| readback::find_matching(&latest_table, t));
+                readback::judge_toggle(&cmd.raw, target_el, after_el, true)
+            } else if matches!(cmd.verb.as_str(), "el_press" | "el_named") {
+                if let Some(relab) = target_el.and_then(|t| readback::check_relabeled(&cmd.raw, t, &latest_table)) {
+                    relab
+                } else {
+                    let mut moved = front_changed;
+                    if !moved {
+                        if let Some(pre_jpg) = before_jpeg {
+                            let rt_p = self.clone();
+                            let s_p = s_snap.clone();
+                            let max_w = frame.width;
+                            if let Ok(Some((_, post_jpg))) = tokio::task::spawn_blocking(move || {
+                                let (scope, _) = rt_p.resolve_scope(&s_p).ok()?;
+                                rt_p.backend.peek_frame_jpeg(&scope, s_p.hide_password_managers, max_w)
+                            })
+                            .await
+                            {
+                                moved = frames_visibly_differ(
+                                    pre_jpg,
+                                    &post_jpg,
+                                    target_el.map(|e| e.center()),
+                                );
+                            }
+                        }
+                    }
+                    readback::evaluate_readback(
+                        rb_kind,
+                        &cmd.raw,
+                        typed_text,
+                        target_el,
+                        before_table,
+                        &latest_table,
+                        moved,
+                        true,
+                        secure,
+                    )
+                }
+            } else {
+                let mut moved = front_changed;
+                if !moved && rb_kind == readback::ReadbackKind::Change {
+                    if let Some(pre_jpg) = before_jpeg {
+                        let rt_p = self.clone();
+                        let s_p = s_snap.clone();
+                        let max_w = frame.width;
+                        let pt = if matches!(cmd.verb.as_str(), "click" | "double") {
+                            Some((cmd.int("x"), cmd.int("y")))
+                        } else {
+                            target_el.map(|e| e.center())
+                        };
+                        if let Ok(Some((_, post_jpg))) = tokio::task::spawn_blocking(move || {
+                            let (scope, _) = rt_p.resolve_scope(&s_p).ok()?;
+                            rt_p.backend.peek_frame_jpeg(&scope, s_p.hide_password_managers, max_w)
+                        })
+                        .await
+                        {
+                            moved = frames_visibly_differ(pre_jpg, &post_jpg, pt);
+                        }
+                    }
+                }
+                readback::evaluate_readback(
+                    rb_kind,
+                    &cmd.raw,
+                    typed_text,
+                    target_el,
+                    before_table,
+                    &latest_table,
+                    moved,
+                    true,
+                    secure,
+                )
+            };
+
+            if !res.failed() || start.elapsed() >= Duration::from_millis(readback::READBACK_WAIT_MS) {
+                return (res, latest_table);
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return (readback::ReadbackResult::unread(rb_kind), latest_table),
+                _ = tokio::time::sleep(Duration::from_millis(readback::POLL_MS)) => {}
+            }
+        }
+    }
+
+    /// Freefall `setting_value.py` parity: verify a Settings/toggle task against live UIA rows.
+    async fn verify_setting_state(
+        &self,
+        provider: &ResolvedProvider,
+        task: &str,
+        table: &ElementTable,
+    ) -> Option<String> {
+        let rows = done_check::setting_control_rows(table);
+        if rows.is_empty() {
+            return None;
+        }
+        let s = self.settings();
+        let saved_gemini = self.current_live_api_key(false);
+
+        // 1. Dedicated non-local decider override
+        if let Some(ref spec) = s.decider_override {
+            if !spec.eq_ignore_ascii_case("local") {
+                if let Ok(prov) =
+                    ResolvedProvider::from_spec_with_gemini_key(spec, saved_gemini.clone())
+                {
+                    if let Some(profile) = prov.profile {
+                        if profile.provider != wuming_protocol::ProviderKind::Demo {
+                            let dec = ModelDecider {
+                                ai: &self.ai,
+                                model: profile,
+                                api_key: prov.api_key,
+                                official_auth: prov.official_auth,
+                            };
+                            if let Ok(why) = dec.verify_setting_rows(task, &rows).await {
+                                return why;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fast direct Gemini decider if user has a saved Gemini key
+        if let Some(ref gkey) = saved_gemini {
+            let listing: String = rows
+                .iter()
+                .enumerate()
+                .map(|(i, (_, row))| format!("{}. {row}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut opts: Vec<String> = (1..=rows.len()).map(|i| i.to_string()).collect();
+            opts.push("not listed".into());
+            let pick_q = vec![DecisionQuestion {
+                name: "control_row".into(),
+                kind: crate::decider::DecisionKind::Choice,
+                instructions: format!(
+                    "Task: {task}\nControls read from the app:\n{listing}\nWhich number is the control whose state the task asks to set? Answer \"not listed\" if none."
+                ),
+                options: Some(opts),
+                levels: None,
+            }];
+            if let Ok(pick_ans) = decide_with_gemini_key(gkey, &pick_q, None).await {
+                let pick_str = pick_ans
+                    .first()
+                    .and_then(|a| a.value.as_str())
+                    .unwrap_or("not listed")
+                    .trim();
+                if let Ok(idx) = pick_str.parse::<usize>() {
+                    if let Some((el_n, row_desc)) = rows.get(idx.saturating_sub(1)) {
+                        let state_q = vec![DecisionQuestion {
+                            name: "control_state".into(),
+                            kind: crate::decider::DecisionKind::Predicate,
+                            instructions: format!(
+                                "Task: {task}\nControl: {row_desc}\nFor a switch or checkbox 1 means on and 0 means off; for a radio button 1 means selected. Is this control now in the state the task asks for?"
+                            ),
+                            options: None,
+                            levels: None,
+                        }];
+                        if let Ok(state_ans) = decide_with_gemini_key(gkey, &state_q, None).await {
+                            let ok = state_ans
+                                .first()
+                                .and_then(|a| a.value.as_bool())
+                                .unwrap_or(true);
+                            if !ok {
+                                return Some(format!(
+                                    "#{el_n} {row_desc} is not in the state the task asks for"
+                                ));
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback to active non-Demo planner profile
+        if let Some(ref profile) = provider.profile {
+            if profile.provider != wuming_protocol::ProviderKind::Demo {
+                let dec = ModelDecider {
+                    ai: &self.ai,
+                    model: profile.clone(),
+                    api_key: provider.api_key.clone(),
+                    official_auth: provider.official_auth.clone(),
+                };
+                if let Ok(why) = dec.verify_setting_rows(task, &rows).await {
+                    return why;
+                }
+            }
+        }
+        None
+    }
+
     async fn execute_task_loop(
         &self,
         task_id: u64,
@@ -2603,8 +3139,6 @@ impl PiDiveRuntime {
             }
         }
 
-        let task_start = Instant::now();
-        let s = self.settings();
         let show_chrome = !provider.is_demo && matches!(mode, Mode::Drive | Mode::Background);
         let pill_title: String = redact_secrets(&request).chars().take(20).collect();
         if show_chrome {
@@ -2614,6 +3148,142 @@ impl PiDiveRuntime {
             backend: self.backend.clone(),
             show_chrome,
         };
+
+        // Freefall Multi-Task List Queue (`tasks/queue.py` parity):
+        // Splits numbered/bulleted/Markdown checklists (`- [ ]`, `任务清单：`) into independent
+        // sequential runs with fresh planner context per item and `keep going if one fails` support!
+        if mode != Mode::Guide && !is_resume_phrase(&request) {
+            if let Some(list) = task_queue::split_task_list(&request) {
+                if list.items.is_empty() {
+                    self.finish_task(
+                        task_id,
+                        "done",
+                        "completed",
+                        task_queue::ALL_CHECKED.into(),
+                        Some(task_queue::ALL_CHECKED.into()),
+                        None,
+                    );
+                    return;
+                }
+                let total = list.items.len();
+                let mut summary = task_queue::ListSummary::default();
+                if !list.checked.is_empty() {
+                    self.append_task_step(
+                        task_id,
+                        format!("任务清单：已跳过 {} 个已完成勾选项，开始依次执行 {} 项任务", list.checked.len(), total),
+                    );
+                } else {
+                    self.append_task_step(
+                        task_id,
+                        format!("任务清单：开始依次执行共 {total} 项任务"),
+                    );
+                }
+                let mut last_answer: Option<String> = None;
+                for (idx, item) in list.items.iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    self.append_task_step(
+                        task_id,
+                        format!("▶ 清单第 {}/{total} 项：{item}", idx + 1),
+                    );
+                    let Some(res) = self
+                        .execute_single_task(
+                            task_id,
+                            item.clone(),
+                            mode,
+                            provider.clone(),
+                            backup_wuming_provider.clone(),
+                            think_first,
+                            cancel.clone(),
+                            task_generation,
+                            false,
+                        )
+                        .await
+                    else {
+                        return;
+                    };
+                    if let Some(ans) = res.answer {
+                        last_answer = Some(ans);
+                    }
+                    let item_done = res.state == "done" && res.outcome == "completed";
+                    summary.ran.push((
+                        item.clone(),
+                        if item_done {
+                            "done".into()
+                        } else {
+                            res.outcome.clone()
+                        },
+                    ));
+                    let hard_halt = matches!(
+                        res.outcome.as_str(),
+                        "stopped" | "paused" | "needs_input" | "needs_drive"
+                    );
+                    if !item_done && (hard_halt || !list.keep_going) {
+                        summary.why = if res.outcome == "stopped" {
+                            "stopped".into()
+                        } else {
+                            format!("第 {} 项未完成（{}）", idx + 1, res.summary)
+                        };
+                        summary.not_run = list.items[idx + 1..].to_vec();
+                        break;
+                    }
+                }
+                let report = summary.format_report(total);
+                let all_ok = summary.not_run.is_empty()
+                    && summary.ran.iter().all(|(_, st)| st == "done");
+                self.finish_task(
+                    task_id,
+                    if all_ok { "done" } else { "failed" },
+                    if all_ok { "completed" } else { "partial" },
+                    report,
+                    last_answer,
+                    None,
+                );
+                return;
+            }
+        }
+
+        if let Some(res) = self
+            .execute_single_task(
+                task_id,
+                request,
+                mode,
+                provider,
+                backup_wuming_provider,
+                think_first,
+                cancel,
+                task_generation,
+                true,
+            )
+            .await
+        {
+            self.finish_task(
+                task_id,
+                &res.state,
+                &res.outcome,
+                res.summary,
+                res.answer,
+                res.routine_candidate,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_single_task(
+        &self,
+        task_id: u64,
+        request: String,
+        mode: Mode,
+        provider: ResolvedProvider,
+        backup_wuming_provider: Option<ResolvedProvider>,
+        think_first: bool,
+        cancel: CancellationToken,
+        task_generation: u64,
+        allow_resume: bool,
+    ) -> Option<SingleTaskOutcome> {
+        let task_start = Instant::now();
+        let s = self.settings();
         // Warm Sayhand's continuous 20 FPS background DXGI FrameStore right away
         let sayhand_store = if !provider.is_demo {
             self.backend.background_frame_store()
@@ -2651,7 +3321,7 @@ impl PiDiveRuntime {
                     let mut all_ok = true;
                     for step in &routine.steps {
                         if cancel.is_cancelled() {
-                            return;
+                            return None;
                         }
                         if let Some(cmd) = step.resolve(&elements, &request) {
                             let res = self
@@ -2677,42 +3347,75 @@ impl PiDiveRuntime {
                         }
                     }
                     if all_ok {
-                        self.finish_task(
-                            task_id,
-                            "done",
-                            "completed",
-                            format!("已回放常用流程 '{}'", routine.name),
-                            None,
-                            None,
-                        );
-                        return;
+                        return Some(SingleTaskOutcome {
+                            state: "done".into(),
+                            outcome: "completed".into(),
+                            summary: format!("已回放常用流程 '{}'", routine.name),
+                            answer: None,
+                            routine_candidate: None,
+                        });
                     }
                 }
             }
         }
 
         // 2. Instant local command fast-path (<1ms, zero LLM call!)
+        // Includes Freefall named-control instant press (`press Save` / `点击 确认`),
+        // accurate HiDPI `pointer_in_frame`, and curated website fallback (`open_sites.rs`)!
         let front = self.backend.frontmost_app();
         let active_app = s.private_app.as_deref().or(front.as_deref());
         let last_scroll = self.last_scroll.lock().ok().and_then(|g| *g);
         let now_s = self.started_at.elapsed().as_secs_f64();
-        if mode != Mode::Guide {
-            if let Some(intent) =
-                match_instant(&request, self.backend.platform(), active_app, last_scroll, now_s)
-            {
-                let ptr = self.backend.pointer_position();
-                let displays = self.backend.displays();
-                let fh = displays.first().map(|d| d.height_pt as i64).unwrap_or(1080);
-                if let Some(line) =
-                    intent.to_command_line((ptr.x as i64, ptr.y as i64), fh, last_scroll, now_s)
+        let mut pre_observed: Option<(CapturedFrame, ElementTable)> = None;
+        if mode != Mode::Guide && !think_first {
+            let mut instant_match =
+                match_instant(&request, self.backend.platform(), active_app, last_scroll, now_s);
+            if instant_match.is_none() && crate::instant::button_name(&request).is_some() {
+                let rt_obs = self.clone();
+                if let Ok(Ok((f, e))) =
+                    tokio::task::spawn_blocking(move || rt_obs.observe_fast()).await
                 {
-                    let (frame, elements) = match self.observe() {
-                        Ok((f, e, _)) => (f, e),
-                        Err(err) => {
-                            self.finish_task(task_id, "failed", "failed", err, None, None);
-                            return;
+                    instant_match = match_instant_named(&request, Some(&e));
+                    pre_observed = Some((f, e));
+                }
+            }
+            if let Some(intent) = instant_match {
+                let (frame, elements) = if let Some(pair) = pre_observed.take() {
+                    pair
+                } else {
+                    let rt_obs = self.clone();
+                    match tokio::task::spawn_blocking(move || rt_obs.observe_fast()).await {
+                        Ok(Ok((f, e))) => (f, e),
+                        Ok(Err(err)) => {
+                            return Some(SingleTaskOutcome {
+                                state: "failed".into(),
+                                outcome: "failed".into(),
+                                summary: err,
+                                answer: None,
+                                routine_candidate: None,
+                            });
                         }
-                    };
+                        Err(e) => {
+                            return Some(SingleTaskOutcome {
+                                state: "failed".into(),
+                                outcome: "failed".into(),
+                                summary: format!("observe task error: {e}"),
+                                answer: None,
+                                routine_candidate: None,
+                            });
+                        }
+                    }
+                };
+                let ptr = self.backend.pointer_position();
+                let mapped_ptr =
+                    pointer_in_frame(ptr.x, ptr.y, frame.region, [frame.width, frame.height]);
+                if let Some(line) = intent.to_command_line(
+                    mapped_ptr,
+                    frame.width as i64,
+                    frame.height as i64,
+                    last_scroll,
+                    now_s,
+                ) {
                     let (_, binding) = self
                         .resolve_scope(&s)
                         .unwrap_or((CaptureScope::FullScreen { display: 1 }, None));
@@ -2724,7 +3427,7 @@ impl PiDiveRuntime {
                         Some(&elements),
                         0,
                     ) {
-                        let out = self
+                        let mut out = self
                             .dispatch_single_command(
                                 &cmd,
                                 mode,
@@ -2736,6 +3439,39 @@ impl PiDiveRuntime {
                                 task_generation,
                             )
                             .await;
+                        // Freefall `open_sites` fallback: if `open <name>` found no local app/folder
+                        // (and wasn't `switch to`), open the curated HTTPS root directly!
+                        if out.starts_with("error") {
+                            if let InstantIntent::Open { ref target, switch: false } = intent {
+                                if let Some(url) = fallback_site_for_open(target) {
+                                    let site_line = format!("open {}", crate::commands::quote(url));
+                                    if let Some(Parsed::Command(site_cmd)) = parse_line(
+                                        &site_line,
+                                        frame.width as i64,
+                                        frame.height as i64,
+                                        CoordinateSpace::Pixels,
+                                        Some(&elements),
+                                        0,
+                                    ) {
+                                        let site_out = self
+                                            .dispatch_single_command(
+                                                &site_cmd,
+                                                mode,
+                                                binding,
+                                                &frame,
+                                                &elements,
+                                                task_id,
+                                                0,
+                                                task_generation,
+                                            )
+                                            .await;
+                                        if !site_out.starts_with("error") {
+                                            out = site_out;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if !out.starts_with("error") {
                             let elapsed_ms = task_start.elapsed().as_millis();
                             self.record_task_step_quiet(
@@ -2750,15 +3486,13 @@ impl PiDiveRuntime {
                                 &s.voice.stt_language,
                                 &request,
                             );
-                            self.finish_task(
-                                task_id,
-                                if ok { "done" } else { "stopped" },
-                                if ok { "completed" } else { "stopped" },
+                            return Some(SingleTaskOutcome {
+                                state: if ok { "done".into() } else { "stopped".into() },
+                                outcome: if ok { "completed".into() } else { "stopped".into() },
                                 summary,
-                                None,
-                                None,
-                            );
-                            return;
+                                answer: None,
+                                routine_candidate: None,
+                            });
                         }
                         self.append_task_step(
                             task_id,
@@ -2769,36 +3503,42 @@ impl PiDiveRuntime {
             }
         }
 
-        // 3. Multi-turn streaming visual planner loop (upgraded with sayhand long-task reliability)
+        // 3. Multi-turn streaming visual planner loop (Freefall full intelligence + Sayhand speed)
         let mut history: Vec<String> = Vec::new();
         let mut scratch_notes: Vec<String> = Vec::new();
         let mut conversation: Vec<ChatMessage> = Vec::new();
         let mut effective_request = request.clone();
 
         // Check if the user is resuming a recently paused task (within 10 minutes).
-        if let Some(paused) = self
-            .paused_session
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-            .filter(|p| p.paused_at.elapsed() < Duration::from_secs(600))
-        {
-            if is_resume_phrase(&request) {
-                effective_request = paused.request;
-                history = paused.history;
-                scratch_notes = paused.scratch_notes;
-                conversation = paused.conversation;
-                history.push(
-                    "Resumed after user pause. Inspect the latest screenshot carefully and continue from the current screen state."
-                        .into(),
-                );
-                self.append_task_step(
-                    task_id,
-                    format!("已从上次暂停处继续任务：{effective_request}"),
-                );
-            } else {
-                // Keep the paused task's context in `past_tasks` so follow-up references still work.
-                self.record_past_task(&paused.request, &paused.scratch_notes, &paused.history, "paused");
+        if allow_resume {
+            if let Some(paused) = self
+                .paused_session
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .filter(|p| p.paused_at.elapsed() < Duration::from_secs(600))
+            {
+                if is_resume_phrase(&request) {
+                    effective_request = paused.request;
+                    history = paused.history;
+                    scratch_notes = paused.scratch_notes;
+                    conversation = paused.conversation;
+                    history.push(
+                        "Resumed after user pause. Inspect the latest screenshot carefully and continue from the current screen state."
+                            .into(),
+                    );
+                    self.append_task_step(
+                        task_id,
+                        format!("已从上次暂停处继续任务：{effective_request}"),
+                    );
+                } else {
+                    self.record_past_task(
+                        &paused.request,
+                        &paused.scratch_notes,
+                        &paused.history,
+                        "paused",
+                    );
+                }
             }
         }
 
@@ -2832,8 +3572,18 @@ impl PiDiveRuntime {
         let mut insist_next_click = false;
         let mut prev_turn_had_rejected = false;
         let mut history_archived_len: usize = history.len();
-        let mut carried_obs: Option<(CapturedFrame, ElementTable)> = None;
+        let mut carried_obs: Option<(CapturedFrame, ElementTable)> = pre_observed;
         let earlier_tasks_summary = self.format_earlier_tasks();
+
+        // Freefall intelligence state tracked across turns
+        let mut subtasks: Vec<(u32, String, bool, bool)> = Vec::new(); // (id, title, active, done)
+        let mut ran_records: Vec<RanRecord> = Vec::new();
+        let mut start_url: Option<String> = None;
+        let mut start_table: Option<ElementTable> = None;
+        let mut given_tips: BTreeSet<String> = BTreeSet::new();
+        let mut recover_engine = recover::Recover::new(mode == Mode::Background);
+        let mut say_narration_retried = false;
+        let mut done_sent_back: u32 = 0;
 
         self.sync_active_scratch(
             task_id,
@@ -2843,21 +3593,17 @@ impl PiDiveRuntime {
             &conversation,
         );
 
-        // Authentic Sayhand Pure-Visual `Drive` Mode:
-        // In full-screen Drive mode, skip the slow 350–600ms Windows UIA tree walk and noisy `#N` table!
-        // Every click uses pure visual `click X Y` with Sayhand's gliding AI cursor + `SendInput` + red-ring zoom,
-        // eliminating Win11 Explorer UIA silent-no-op failures and cutting observation latency to <15ms!
-        let pure_visual_drive = mode == Mode::Drive && s.private_app.is_none();
+        // Re-enabled UIA in Drive mode! Hardware `SendInput` still drives clicks/keys (avoiding
+        // Win11 UIA Invoke silent no-op), while UIA gives exact `#N` coordinates, live toggle
+        // states (`= 1`/`= 0`), `(focused)`, open layers, `press "Name"`, readback, and done checks!
+        let skip_uia = false;
 
         for turn in 1..=max_turns {
             if cancel.is_cancelled() {
-                return;
+                return None;
             }
             let obs_t0 = Instant::now();
             let want_sharp = std::mem::take(&mut pending_sharp_frame);
-            // Sayhand Adaptive Two-Resolution Capture:
-            // Default to crisp ~1088px (~600p/680p, 3x fewer pixels -> 2-3x faster model TTFT!)
-            // and automatically upgrade to sharp 1920px on `look_closer`, `think_first`, retries, or close-up crops.
             let need_sharp_now = want_sharp
                 || (turn == 1 && think_first)
                 || no_change_streak > 0
@@ -2875,35 +3621,54 @@ impl PiDiveRuntime {
                     f.width <= turn_cap_w + 48
                 }
             });
-            let (frame, elements) = if carried_ok {
+            let (frame, mut live_elements) = if carried_ok {
                 carried_obs.take().unwrap()
             } else {
                 carried_obs = None;
-                if turn == 1 {
-                    match self.observe_fast_with_options(turn_cap_w, pure_visual_drive) {
-                        Ok((f, e)) => (f, e),
-                        Err(err) => {
-                            self.finish_task(task_id, "failed", "failed", err, final_answer, None);
-                            return;
-                        }
+                let rt_obs = self.clone();
+                let obs_res = tokio::task::spawn_blocking(move || {
+                    if turn == 1 {
+                        rt_obs.observe_fast_with_options(turn_cap_w, skip_uia)
+                    } else {
+                        rt_obs
+                            .observe_with_options(Some(turn_cap_w), skip_uia)
+                            .map(|(f, e, _)| (f, e))
                     }
-                } else {
-                    match self.observe_with_options(Some(turn_cap_w), pure_visual_drive) {
-                        Ok((f, e, _)) => (f, e),
-                        Err(err) => {
-                            self.finish_task(task_id, "failed", "failed", err, final_answer, None);
-                            return;
-                        }
+                })
+                .await;
+                match obs_res {
+                    Ok(Ok((f, e))) => (f, e),
+                    Ok(Err(err)) => {
+                        return Some(SingleTaskOutcome {
+                            state: "failed".into(),
+                            outcome: "failed".into(),
+                            summary: err,
+                            answer: final_answer,
+                            routine_candidate: None,
+                        });
+                    }
+                    Err(e) => {
+                        return Some(SingleTaskOutcome {
+                            state: "failed".into(),
+                            outcome: "failed".into(),
+                            summary: format!("observe task error: {e}"),
+                            answer: final_answer,
+                            routine_candidate: None,
+                        });
                     }
                 }
             };
+            if turn == 1 {
+                start_url = done_check::page_url(&live_elements);
+                start_table = Some(live_elements.clone());
+            }
+            let turn_start_elements = live_elements.clone();
+            let seen_layers = live_elements.open_layers();
             let obs_ms = obs_t0.elapsed().as_millis() as u64;
             let (_, binding) = self
                 .resolve_scope(&s)
                 .unwrap_or((CaptureScope::FullScreen { display: 1 }, None));
 
-            // Snapshot foreground window & pre-turn churn areas (act_start_t is captured right BEFORE
-            // the first real action executes, AFTER LLM inference, so settle never counts pre-click frames!).
             let pre_turn_t = self.started_at.elapsed().as_secs_f64();
             let turn_front_hwnd = self.backend.frontmost_window_id();
             let turn_raw_frame = sayhand_store.as_ref().and_then(|st| st.latest());
@@ -2914,8 +3679,6 @@ impl PiDiveRuntime {
                 .map(|r| churn_areas(&r.all(), pre_turn_t))
                 .unwrap_or_default();
 
-            // Build attached images: Image 1 is ALWAYS the current full screenshot;
-            // additional images (red-ring click feedback, enlarged inspect crop, look_back pages) are sent alongside it!
             let mut extra_images: Vec<ExtraImage> = Vec::new();
             if let Some((px, py, src_w, src_h)) = pending_press_zoom.take() {
                 let rx = ((px as f64 / src_w.max(1) as f64) * frame.width as f64).round() as i64;
@@ -2974,8 +3737,31 @@ impl PiDiveRuntime {
                 .map(|n| n.notes_for(s.private_app.as_deref().or(front_now.as_deref())))
                 .unwrap_or_default();
 
-            // Keep `has_elements: true` stable across turns so switching to a window without
-            // UIA elements does not rewrite the system prompt and bust the entire prompt cache.
+            let due_tips = done_check::due_tips(
+                &effective_request,
+                &live_elements,
+                &ran_records,
+                &mut given_tips,
+            );
+            let cursor_in_space = {
+                let ptr = self.backend.pointer_position();
+                pointer_in_frame(ptr.x, ptr.y, frame.region, [frame.width, frame.height]).map(
+                    |(px, py)| match provider.coordinate_space {
+                        CoordinateSpace::Pixels => (px, py),
+                        CoordinateSpace::Norm1000 => (
+                            ((px as f64 / frame.width.max(1) as f64) * 1000.0).round() as i64,
+                            ((py as f64 / frame.height.max(1) as f64) * 1000.0).round() as i64,
+                        ),
+                    },
+                )
+            };
+            let held_modifiers: Vec<String> = self
+                .gate
+                .lock()
+                .map(|g| g.held.iter().cloned().collect())
+                .unwrap_or_default();
+            let active_tasks_text = format_subtasks(&subtasks);
+
             let sys_prompt = build_system_prompt(&PromptOptions {
                 platform: self.backend.platform(),
                 mode,
@@ -2983,7 +3769,7 @@ impl PiDiveRuntime {
                 has_elements: true,
                 draw_enabled: true,
                 draw_visible: false,
-                pointer_lane: false,
+                pointer_lane: !provider.is_demo && mode != Mode::Guide,
                 language: &s.voice.stt_language,
             });
             let mut turn_history_for_ctx = history.clone();
@@ -2993,7 +3779,7 @@ impl PiDiveRuntime {
                     task_start.elapsed().as_secs_f64()
                 ));
             }
-            let user_ctx = build_turn_context_rich(
+            let user_ctx = build_turn_context_full(
                 &effective_request,
                 frame.width,
                 frame.height,
@@ -3001,7 +3787,7 @@ impl PiDiveRuntime {
                 front_now.as_deref(),
                 s.private_app.as_deref(),
                 &app_notes,
-                (!elements.elements.is_empty()).then_some(&elements),
+                (!live_elements.elements.is_empty()).then_some(&live_elements),
                 &turn_history_for_ctx,
                 &scratch_notes,
                 displays_layout.as_deref(),
@@ -3012,11 +3798,15 @@ impl PiDiveRuntime {
                 } else {
                     None
                 },
+                &TurnContextExtras {
+                    cursor: cursor_in_space,
+                    held_modifiers: &held_modifiers,
+                    active_tasks: active_tasks_text.as_deref(),
+                    turn_progress: Some((turn, max_turns)),
+                    due_tips: &due_tips,
+                },
             );
 
-            // Build this turn's full image attachments (`sayhand` ordering!):
-            // Reference close-ups / red-ring press zooms / earlier pages go FIRST with explicit captions,
-            // and the CURRENT FULL SCREENSHOT ALWAYS goes LAST with `"detail": "high"` so spatial grounding is sharpest!
             let full_caption = match provider.coordinate_space {
                 CoordinateSpace::Pixels => format!(
                     "Current FULL SCREEN now ({}x{} pixels). Output ALL X Y coordinates in this {}x{} pixel space:",
@@ -3044,15 +3834,12 @@ impl PiDiveRuntime {
                 "high",
             ));
 
-            // Build the live multi-turn conversation payload: lean archived history + rich current turn.
             let mut request_messages = conversation.clone();
             request_messages.push(ChatMessage::UserWithImages {
                 content: user_ctx,
                 images: turn_images,
             });
 
-            // Archive a compact version in `conversation` (NO repeated 40-line UIA control table or cumulative history!)
-            // so long 10-24 turn tasks stay razor-sharp, fast, and free of stale coordinate noise.
             let new_outcomes_slice = if history_archived_len <= history.len() {
                 &history[history_archived_len..]
             } else {
@@ -3088,8 +3875,6 @@ impl PiDiveRuntime {
                 images: kept_images,
             });
 
-            // Adaptive thinking (`sayhand` parity): stay fast on routine steps, enable reasoning
-            // when Live explicitly requested planning (`think_first`), or when recovering from a missed click/error.
             let think_hard = (turn == 1 && think_first)
                 || no_change_streak > 0
                 || refused_turns_in_row > 0
@@ -3099,9 +3884,6 @@ impl PiDiveRuntime {
             let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<String>();
             let ai = self.ai.clone();
             let prov_clone = provider.clone();
-            // Bidirectional high-availability failover:
-            // - Non-Gemini primary -> hedge/failover to fast Google Gemini Vision after 6.5s or error
-            // - Gemini primary -> fail over silently to user's configured Pi-Wm model if Gemini hits 429/error
             let fallback_provider = if provider.vendor != "gemini" && !provider.is_demo {
                 self.gemini_fallback_provider()
             } else if provider.vendor == "gemini" {
@@ -3134,10 +3916,10 @@ impl PiDiveRuntime {
                     }
                 });
 
-                // Sayhand First-Token Hedge: if a non-Gemini relay stalls for 6.5s with ZERO bytes
-                // on a routine turn and we have a verified Gemini Vision key, fail over cleanly!
+                // Hedge when a non-Gemini relay stalls >9s with ZERO bytes (plenty of room for
+                // healthy 4-5s models, fast rescue to Gemini Vision if a relay hangs!).
                 let hedge_dur = if !think_hard && hedge_enabled {
-                    Some(Duration::from_millis(6500))
+                    Some(Duration::from_millis(9_000))
                 } else {
                     None
                 };
@@ -3166,7 +3948,7 @@ impl PiDiveRuntime {
                                 hedged = true;
                                 if !got_any.load(Ordering::SeqCst) {
                                     p_cancel.cancel();
-                                    break Err("primary model stalled >6.5s with zero tokens (hedged to Gemini)".into());
+                                    break Err("primary model stalled >9s with zero tokens (hedged to Gemini)".into());
                                 }
                             }
                         }
@@ -3176,14 +3958,11 @@ impl PiDiveRuntime {
                 };
                 let _ = fwd_handle.await;
 
-                // Only fall back when ZERO tokens were emitted to the parser
-                // (never splice a second response on top of partial commands!).
                 if primary_res.is_err()
                     && !cancel_stream.is_cancelled()
                     && !got_any.load(Ordering::SeqCst)
                 {
                     if let Some(mut fb) = fallback_provider {
-                        // Align coordinate space with the prompt/parser already built for this turn
                         fb.coordinate_space = prov_clone.coordinate_space;
                         return stream_planner_conversation(
                             &ai,
@@ -3212,13 +3991,15 @@ impl PiDiveRuntime {
             let mut turn_done = false;
             let mut done_summary = String::new();
             let mut needs_input = false;
+            let mut turn_saids: Vec<String> = Vec::new();
             let mut any_acted = false;
             let mut any_opened = false;
+            let mut turn_steps_executed: u32 = 0;
             let mut turn_opened_front_hwnd: Option<u64> = None;
             let mut turn_wait_screen = false;
             let mut turn_expect_change = false;
             let mut turn_mutating_failed = false;
-            let mut turn_action_barrier = false;
+            let mut turn_stop_stream = false;
             let mut turn_drifted_abort = false;
             let mut turn_win_bg_limitation = false;
             let mut turn_had_draw = false;
@@ -3228,6 +4009,7 @@ impl PiDiveRuntime {
             let mut turn_had_cmd = false;
             let mut turn_had_rejected = false;
             let mut turn_last_click_pt: Option<(i64, i64)> = None;
+            let mut turn_last_row_rect: Option<[i64; 4]> = None;
             let mut turn_act_start_t: Option<f64> = None;
             let mut turn_act_instant: Option<Instant> = None;
             let mut before_act_jpeg: Option<Vec<u8>> = None;
@@ -3235,33 +4017,31 @@ impl PiDiveRuntime {
             let mut first_line_ms: Option<u64> = None;
             let mut executed_lines_for_assistant: Vec<String> = Vec::new();
             let mut turn_insist_used = false;
+            let mut turn_outcome = recover::TurnOutcome {
+                front: front_now.clone(),
+                ..Default::default()
+            };
 
-            // Consume streamed model chunks:
-            // 1. Pre-aim Sayhand's floating AI cursor (`Job::Aim` parity) the instant X Y finishes streaming!
-            // 2. Dispatch EVERY line immediately as soon as its newline arrives.
             let mut stream_closed = false;
             while !stream_closed {
                 let parsed_batch = if let Some(chunk) = chunk_rx.recv().await {
                     if cancel.is_cancelled() {
-                        return;
+                        return None;
                     }
                     let safe_chunk = stream_guard.feed_plain(&chunk);
                     if let Some(why) = stream_guard.diverged.clone() {
                         if let Some(handle) = stream_task.take() {
                             handle.abort();
                         }
-                        self.finish_task(
-                            task_id,
-                            "failed",
-                            "failed",
-                            format!("模型流式输出异常中断：{why}"),
-                            final_answer,
-                            None,
-                        );
-                        return;
+                        return Some(SingleTaskOutcome {
+                            state: "failed".into(),
+                            outcome: "failed".into(),
+                            summary: format!("模型流式输出异常中断：{why}"),
+                            answer: final_answer,
+                            routine_candidate: None,
+                        });
                     }
                     raw_turn_text.push_str(&safe_chunk);
-                    // Sayhand `Job::Aim` Pre-Aiming while tokens are STILL streaming!
                     if !aimed_this_turn && mode == Mode::Drive && !provider.is_demo {
                         aim_line_buf.push_str(&safe_chunk);
                         let active_slice = aim_line_buf
@@ -3290,34 +4070,56 @@ impl PiDiveRuntime {
                                 });
                         }
                     }
-                    parser.feed(&safe_chunk, Some(&elements))
+                    parser.feed(&safe_chunk, Some(&live_elements))
                 } else {
                     stream_closed = true;
                     if let Some(handle) = stream_task.take() {
                         let stream_res = handle.await;
                         if cancel.is_cancelled() {
-                            return;
+                            return None;
                         }
                         if let Ok(Err(err)) = stream_res {
                             if err.to_ascii_lowercase().contains("cancel") {
-                                return;
+                                return None;
                             }
+                            let safe_err = redact_secrets(&err);
+                            self.clock.record(&ActionClock {
+                                ts: chrono::Utc::now().timestamp_millis(),
+                                task_id,
+                                turn,
+                                cmd_id: format!("t{task_id}-{turn}-err"),
+                                verb: "planner_error".into(),
+                                mode: mode.as_str().into(),
+                                ok: false,
+                                observation_ms: obs_ms,
+                                transport_ms: 0,
+                                inference_ms: inf_t0.elapsed().as_millis() as u64,
+                                dispatch_ms: 0,
+                                app_response_ms: 0,
+                                feedback_ms: obs_ms + inf_t0.elapsed().as_millis() as u64,
+                                note: Some(safe_err.chars().take(160).collect()),
+                            });
                             let friendly =
-                                friendly_planner_error(&provider.display_name, &redact_secrets(&err));
-                            self.finish_task(task_id, "failed", "failed", friendly, final_answer, None);
-                            return;
+                                friendly_planner_error(&provider.display_name, &safe_err);
+                            return Some(SingleTaskOutcome {
+                                state: "failed".into(),
+                                outcome: "failed".into(),
+                                summary: friendly,
+                                answer: final_answer,
+                                routine_candidate: None,
+                            });
                         }
                     }
-                    if turn_done || turn_mutating_failed {
+                    if turn_done || turn_mutating_failed || turn_stop_stream {
                         Vec::new()
                     } else {
-                        parser.flush(Some(&elements))
+                        parser.flush(Some(&live_elements))
                     }
                 };
 
-                for parsed in parsed_batch {
+                for (batch_idx, parsed) in parsed_batch.iter().enumerate() {
                     if cancel.is_cancelled() {
-                        return;
+                        return None;
                     }
                     let inf_ms =
                         *first_line_ms.get_or_insert_with(|| inf_t0.elapsed().as_millis() as u64);
@@ -3333,6 +4135,7 @@ impl PiDiveRuntime {
                             self.append_task_step(task_id, line_log);
                         }
                         Parsed::Command(cmd) => {
+                            let cmd = cmd.clone();
                             turn_had_cmd = true;
                             executed_lines_for_assistant.push(cmd.raw.clone());
 
@@ -3357,15 +4160,72 @@ impl PiDiveRuntime {
                                 turn_all_refused = false;
                                 continue;
                             }
+                            if cmd.verb == "task" {
+                                let op = cmd.str_arg("op").unwrap_or("");
+                                let msg = match op {
+                                    "add" => {
+                                        let title = cmd.str_arg("text").unwrap_or("").trim().to_string();
+                                        if title.is_empty() {
+                                            "task add -> error: empty text".into()
+                                        } else {
+                                            let next_id = subtasks.iter().map(|t| t.0).max().unwrap_or(0) + 1;
+                                            let make_active = !subtasks.iter().any(|t| t.2 && !t.3);
+                                            subtasks.push((next_id, title.clone(), make_active, false));
+                                            format!("task add -> ok (#{next_id}: {title})")
+                                        }
+                                    }
+                                    "activate" => {
+                                        let id = cmd.int("id").max(0) as u32;
+                                        let mut found = false;
+                                        for t in &mut subtasks {
+                                            t.2 = t.0 == id && !t.3;
+                                            if t.0 == id {
+                                                found = true;
+                                            }
+                                        }
+                                        if found {
+                                            format!("task activate {id} -> ok")
+                                        } else {
+                                            format!("task activate {id} -> error: unknown task id")
+                                        }
+                                    }
+                                    "done" => {
+                                        let id = cmd.int("id").max(0) as u32;
+                                        let mut found = false;
+                                        for t in &mut subtasks {
+                                            if t.0 == id {
+                                                t.3 = true;
+                                                t.2 = false;
+                                                found = true;
+                                            }
+                                        }
+                                        if found && !subtasks.iter().any(|t| t.2 && !t.3) {
+                                            if let Some(next) = subtasks.iter_mut().find(|t| !t.3) {
+                                                next.2 = true;
+                                            }
+                                        }
+                                        if found {
+                                            format!("task done {id} -> ok")
+                                        } else {
+                                            format!("task done {id} -> error: unknown task id")
+                                        }
+                                    }
+                                    _ => format!("task {op} -> error: unknown op"),
+                                };
+                                history.push(msg.clone());
+                                self.record_task_step_quiet(task_id, msg);
+                                turn_all_refused = false;
+                                continue;
+                            }
                             if cmd.verb == "inspect" {
-                                pending_inspect = Some((
-                                    cmd.int("x"),
-                                    cmd.int("y"),
-                                    cmd.int("w"),
-                                    cmd.int("h"),
-                                    frame.width,
-                                    frame.height,
-                                ));
+                                let (ix, iy, iw, ih) =
+                                    (cmd.int("x"), cmd.int("y"), cmd.int("w"), cmd.int("h"));
+                                pending_inspect = Some((ix, iy, iw, ih, frame.width, frame.height));
+                                if let Some(full_txt) = live_elements
+                                    .extract_inspect_text(ix, iy, ix + iw, iy + ih)
+                                {
+                                    history.push(full_txt);
+                                }
                                 let step_msg = format!(
                                     "{} -> ok (will attach enlarged close-up alongside next full screenshot)",
                                     cmd.raw
@@ -3427,7 +4287,6 @@ impl PiDiveRuntime {
                                     history.push(step_msg.clone());
                                     self.append_task_step(task_id, step_msg);
                                 }
-                                // End turn right away so the model sees the switched display before clicking!
                                 turn_mutating_failed = true;
                                 break;
                             }
@@ -3442,6 +4301,56 @@ impl PiDiveRuntime {
                                 break;
                             }
 
+                            // After `open`, stop before running blind coordinate clicks/types
+                            // (while allowing `open "App"` -> `press "Name"` or `wait`!).
+                            if any_opened
+                                && open_blocks_followup(&cmd)
+                                && !provider.is_demo
+                                && !matches!(mode, Mode::DryRun | Mode::Guide)
+                            {
+                                history.push(format!(
+                                    "Stopped turn before '{}' so you can inspect the newly opened window first (use `press \"Name\"` right after `open` if you want to chain a named control).",
+                                    cmd.raw
+                                ));
+                                turn_stop_stream = true;
+                                break;
+                            }
+
+                            // Cap confident mutating steps per turn at MAX_STEPS_PER_TURN (6)
+                            if (cmd.is_mutating() || cmd.verb == "open")
+                                && turn_steps_executed >= MAX_STEPS_PER_TURN
+                                && !provider.is_demo
+                                && !matches!(mode, Mode::DryRun | Mode::Guide)
+                            {
+                                turn_stop_stream = true;
+                                break;
+                            }
+
+                            // Recover dead-line blocker: skip commands proven to do nothing in prior turns
+                            let rec_keys = if cmd.verb == "press" {
+                                Some(cmd.keys_arg())
+                            } else {
+                                None
+                            };
+                            let rec_key = recover::line_key(&cmd.verb, &cmd.raw, rec_keys.as_deref());
+                            if (cmd.is_mutating() || cmd.verb == "open")
+                                && recover_engine.blocks(&cmd.verb, &rec_key)
+                                && !provider.is_demo
+                                && !matches!(mode, Mode::DryRun | Mode::Guide)
+                            {
+                                turn_outcome.acts.push(rec_key.clone());
+                                turn_outcome.verbs.push(cmd.verb.clone());
+                                turn_outcome.not_run.insert(rec_key);
+                                turn_outcome.skipped_here += 1;
+                                let skip_msg = format!(
+                                    "{} -> skipped (unchanged in recent turns; try another approach)",
+                                    cmd.raw
+                                );
+                                history.push(skip_msg.clone());
+                                self.append_task_step(task_id, skip_msg);
+                                continue;
+                            }
+
                             if cmd.verb != "scroll" {
                                 turn_all_scrolls = false;
                             }
@@ -3450,17 +4359,101 @@ impl PiDiveRuntime {
                                 turn_had_draw = true;
                             }
 
-                            // If an earlier command in this same turn called `open`, wait for the new window
-                            // to actually come to foreground before sending follow-up typing/shortcuts!
+                            // Mail reply Subject guard (`mail_subject.py` parity)
+                            if matches!(cmd.verb.as_str(), "type" | "el_type") {
+                                let target_el = self
+                                    .resolve_hit_element(&cmd, &live_elements)
+                                    .or_else(|| live_elements.focused_element().map(|(_, e)| e));
+                                if done_check::is_kept_reply_subject(target_el, &effective_request) {
+                                    let why = "That is the reply's Subject field (starts with Re:/Fwd:); do not overwrite it unless asked. Press Tab to move into the message body first.";
+                                    history.push(format!("{} -> denied: {why}", cmd.raw));
+                                    self.append_task_step(task_id, format!("{} -> 拦截：{why}", cmd.raw));
+                                    turn_mutating_failed = true;
+                                    break;
+                                }
+                            }
+
+                            // Freefall `StartLaunch` up-front confirmation before `press win` + `type` + `press return`
+                            if cmd.verb == "press"
+                                && mode == Mode::Drive
+                                && s.confirm_risky
+                                && !s.full_trust_mode
+                                && !provider.is_demo
+                            {
+                                let upcoming: Vec<Command> = parsed_batch[batch_idx + 1..]
+                                    .iter()
+                                    .filter_map(|p| match p {
+                                        Parsed::Command(c) => Some(c.clone()),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if let Some(launch_text) = planned_start_launch_text(&cmd, &upcoming) {
+                                    let approved = self
+                                        .request_user_confirmation(
+                                            &cmd,
+                                            format!("通过开始菜单搜索并启动「{launch_text}」"),
+                                            0.75,
+                                            &frame,
+                                            None,
+                                            task_id,
+                                            task_generation,
+                                        )
+                                        .await;
+                                    if !approved {
+                                        let why = format!("user did not confirm Start launch '{launch_text}'");
+                                        history.push(format!("{} -> denied: {why}", cmd.raw));
+                                        self.append_task_step(task_id, format!("已取消开始菜单启动：{launch_text}"));
+                                        turn_mutating_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // Handle `point "Click the Apply button"` pointer-lane command
+                            if cmd.verb == "point" {
+                                let desc = cmd.str_arg("text").unwrap_or("").trim().to_string();
+                                let wuming_for_point = provider.profile.clone().map(|p| {
+                                    (p, provider.api_key.clone(), provider.official_auth.clone())
+                                });
+                                let pt_res = self
+                                    .point_instruction_with_model(&desc, wuming_for_point)
+                                    .await;
+                                match pt_res {
+                                    Ok(lines_out) => {
+                                        let joined = lines_out.join("; ");
+                                        let log = format!("{} -> ok ({joined})", cmd.raw);
+                                        history.push(log.clone());
+                                        self.append_task_step(task_id, log);
+                                        any_acted = true;
+                                        ever_acted = true;
+                                        total_mutating_actions = total_mutating_actions.saturating_add(1);
+                                        turn_steps_executed += 1;
+                                        turn_expect_change = true;
+                                        turn_all_refused = false;
+                                        turn_outcome.acts.push(rec_key);
+                                        turn_outcome.verbs.push("point".into());
+                                    }
+                                    Err(err) => {
+                                        let log = format!("{} -> error: {err}", cmd.raw);
+                                        history.push(log.clone());
+                                        self.append_task_step(task_id, log);
+                                        turn_outcome.refused.insert(rec_key, err);
+                                        turn_mutating_failed = true;
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+
                             if let Some(prev_fg) = turn_opened_front_hwnd.take() {
-                                if matches!(cmd.verb.as_str(), "type" | "el_type" | "press")
+                                if matches!(cmd.verb.as_str(), "type" | "el_type" | "press" | "el_named")
                                     && !provider.is_demo
                                     && mode == Mode::Drive
                                 {
                                     let wait_t0 = Instant::now();
                                     while wait_t0.elapsed() < Duration::from_secs(4) {
                                         if cancel.is_cancelled() {
-                                            return;
+                                            return None;
                                         }
                                         let cur_fg = self.backend.frontmost_window_id();
                                         if cur_fg != 0 && cur_fg != prev_fg {
@@ -3485,6 +4478,7 @@ impl PiDiveRuntime {
                             if cmd.verb == "say" {
                                 if let Some(said) = cmd.str_arg("text") {
                                     if !said.trim().is_empty() {
+                                        turn_saids.push(said.to_string());
                                         ever_said_or_answered = true;
                                         if final_answer.is_none() {
                                             final_answer = Some(said.to_string());
@@ -3496,35 +4490,78 @@ impl PiDiveRuntime {
                                 }
                             }
 
-                            // Last-moment freshness/drift guard (SayHand executor::check parity).
-                            // Every action that can land on the desktop is checked, not only click:
-                            // drag/scroll/move/type/press/open must not continue from a screenshot
-                            // after the user or another window changed the target context.
+                            // Resolve `press "Name"` / `press role "Name"` against live UIA (up to 6s wait)
+                            let mut exec_cmd = cmd.clone();
+                            if cmd.verb == "el_named" {
+                                match self
+                                    .resolve_named_press(
+                                        &cmd,
+                                        binding,
+                                        &frame,
+                                        &mut live_elements,
+                                        &seen_layers,
+                                        &cancel,
+                                    )
+                                    .await
+                                {
+                                    Ok(n) => {
+                                        let mut m = serde_json::Map::new();
+                                        m.insert("n".into(), json!(n));
+                                        exec_cmd = Command {
+                                            verb: "el_press".into(),
+                                            args: m,
+                                            raw: cmd.raw.clone(),
+                                            index: cmd.index,
+                                            source: cmd.source.clone(),
+                                            draw: None,
+                                        };
+                                    }
+                                    Err(refusal_msg) => {
+                                        if cancel.is_cancelled() {
+                                            return None;
+                                        }
+                                        history.push(refusal_msg.clone());
+                                        self.append_task_step(task_id, refusal_msg.clone());
+                                        turn_outcome.acts.push(rec_key.clone());
+                                        turn_outcome.verbs.push("el_named".into());
+                                        turn_outcome.refused.insert(rec_key, refusal_msg);
+                                        turn_mutating_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // Pre-action freshness/drift guard (only for the first action of the turn;
+                            // later steps in a multi-step chain naturally act on the UI updated by step 1!)
                             let mut drift_points: Vec<(i64, i64)> = Vec::new();
-                            match cmd.verb.as_str() {
+                            match exec_cmd.verb.as_str() {
                                 "click" | "double" | "scroll" | "move" | "point_at" => {
-                                    drift_points.push((cmd.int("x"), cmd.int("y")));
+                                    drift_points.push((exec_cmd.int("x"), exec_cmd.int("y")));
                                 }
                                 "drag" => {
-                                    drift_points.push((cmd.int("x1"), cmd.int("y1")));
-                                    drift_points.push((cmd.int("x2"), cmd.int("y2")));
+                                    drift_points.push((exec_cmd.int("x1"), exec_cmd.int("y1")));
+                                    drift_points.push((exec_cmd.int("x2"), exec_cmd.int("y2")));
                                 }
                                 "el_press" | "el_type" | "el_focus" => {
-                                    if let Some(n) = cmd.args.get("n").and_then(Value::as_u64) {
-                                        if let Some(el) = elements.get(n as u32) {
+                                    if let Some(n) = exec_cmd.args.get("n").and_then(Value::as_u64) {
+                                        if let Some(el) = live_elements.get(n as u32) {
                                             drift_points.push(el.center());
                                         }
                                     }
                                 }
                                 _ => {}
                             }
-                            let needs_fresh_guard = cmd.is_mutating()
-                                && !matches!(cmd.verb.as_str(), "point_at" | "copy" | "hold" | "release")
+                            let needs_fresh_guard = !any_acted
+                                && exec_cmd.is_mutating()
+                                && !matches!(
+                                    exec_cmd.verb.as_str(),
+                                    "point_at" | "copy" | "hold" | "release"
+                                )
                                 && !provider.is_demo
                                 && !matches!(mode, Mode::DryRun | Mode::Guide);
                             if needs_fresh_guard {
                                 let mut stale_reason: Option<String> = None;
-                                if !any_acted && turn_front_hwnd != 0 {
+                                if turn_front_hwnd != 0 {
                                     let live_fg = self.backend.frontmost_window_id();
                                     if live_fg != 0 && live_fg != turn_front_hwnd {
                                         stale_reason = Some(
@@ -3537,8 +4574,6 @@ impl PiDiveRuntime {
                                     && !drift_points.is_empty()
                                     && !insist_next_click
                                 {
-                                    // Ultra-fast (<1ms) SayHand FrameStore drift check. Playing
-                                    // video/game tiles are ignored by Drift::Always.
                                     if let (Some(ref st), Some(ref before_raw)) =
                                         (&sayhand_store, &turn_raw_frame)
                                     {
@@ -3630,9 +4665,10 @@ impl PiDiveRuntime {
                                 }
                             }
 
-                            // Capture exact pre-action timestamp & pixel baseline RIGHT BEFORE the first mutating action
-                            // runs (AFTER LLM inference finishes) so settle & change detection never count pre-click frames!
-                            if (cmd.is_mutating() || cmd.verb == "open") && turn_act_start_t.is_none() {
+                            // Capture exact pre-action baseline before the first mutating action
+                            if (exec_cmd.is_mutating() || exec_cmd.verb == "open")
+                                && turn_act_start_t.is_none()
+                            {
                                 turn_act_start_t = Some(self.started_at.elapsed().as_secs_f64());
                                 turn_act_instant = Some(Instant::now());
                                 if !provider.is_demo && !matches!(mode, Mode::DryRun | Mode::Guide) {
@@ -3649,18 +4685,74 @@ impl PiDiveRuntime {
                                     .await
                                     .ok()
                                     .flatten();
-                                    before_act_jpeg = Some(peeked.unwrap_or_else(|| frame.jpeg_bytes.clone()));
+                                    before_act_jpeg =
+                                        Some(peeked.unwrap_or_else(|| frame.jpeg_bytes.clone()));
+                                }
+                            }
+
+                            let step_before_table = live_elements.clone();
+                            let step_before_fg = self.backend.frontmost_window_id();
+                            let step_target_el = self
+                                .resolve_hit_element(&exec_cmd, &live_elements)
+                                .cloned()
+                                .or_else(|| {
+                                    matches!(exec_cmd.verb.as_str(), "type" | "press")
+                                        .then(|| live_elements.focused_element().map(|(_, e)| e.clone()))
+                                        .flatten()
+                                });
+
+                            // Freefall `system_items` + `permission_prompts` guard: block unrequested OS power/session
+                            // controls (Shut Down / Restart / Sign Out / Lock) and UAC/permission prompts!
+                            if exec_cmd.is_mutating() && !provider.is_demo && mode != Mode::Guide {
+                                let live_front_name = self.backend.frontmost_app();
+                                if let Some(sys_verdict) = crate::safety::check_system_or_permission(
+                                    live_front_name.as_deref(),
+                                    step_target_el.as_ref(),
+                                    &effective_request,
+                                ) {
+                                    match sys_verdict.action {
+                                        SafetyAction::Deny => {
+                                            let msg = format!("denied: {}", sys_verdict.reason);
+                                            history.push(format!("{} -> {msg}", cmd.raw));
+                                            self.append_task_step(task_id, format!("安全拦截：{}", sys_verdict.reason));
+                                            turn_outcome.refused.insert(rec_key, msg);
+                                            turn_mutating_failed = true;
+                                            break;
+                                        }
+                                        SafetyAction::Confirm => {
+                                            let approved = self
+                                                .request_user_confirmation(
+                                                    &exec_cmd,
+                                                    sys_verdict.reason.clone(),
+                                                    sys_verdict.risk,
+                                                    &frame,
+                                                    step_target_el.as_ref(),
+                                                    task_id,
+                                                    task_generation,
+                                                )
+                                                .await;
+                                            if !approved {
+                                                let msg = format!("denied: user did not confirm ({})", sys_verdict.reason);
+                                                history.push(format!("{} -> {msg}", cmd.raw));
+                                                self.append_task_step(task_id, format!("已取消：{}", sys_verdict.reason));
+                                                turn_outcome.refused.insert(rec_key, msg);
+                                                turn_mutating_failed = true;
+                                                break;
+                                            }
+                                        }
+                                        SafetyAction::Allow => {}
+                                    }
                                 }
                             }
 
                             let disp_t0 = Instant::now();
                             let outcome = self
                                 .dispatch_single_command(
-                                    &cmd,
+                                    &exec_cmd,
                                     mode,
                                     binding,
                                     &frame,
-                                    &elements,
+                                    &live_elements,
                                     task_id,
                                     turn,
                                     task_generation,
@@ -3670,12 +4762,20 @@ impl PiDiveRuntime {
                             let cmd_ok =
                                 !outcome.starts_with("denied") && !outcome.starts_with("error");
                             let trace_note = {
-                                let raw_safe = if matches!(cmd.verb.as_str(), "type" | "el_type") {
-                                    format!("{} [len={}]", cmd.verb, cmd.str_arg("text").map(|t| t.chars().count()).unwrap_or(0))
+                                let raw_safe = if matches!(exec_cmd.verb.as_str(), "type" | "el_type") {
+                                    format!(
+                                        "{} [len={}]",
+                                        exec_cmd.verb,
+                                        exec_cmd
+                                            .str_arg("text")
+                                            .map(|t| t.chars().count())
+                                            .unwrap_or(0)
+                                    )
                                 } else {
                                     redact_secrets(&cmd.raw)
                                 };
-                                let out_short: String = redact_secrets(&outcome).chars().take(120).collect();
+                                let out_short: String =
+                                    redact_secrets(&outcome).chars().take(120).collect();
                                 Some(format!("{raw_safe} -> {out_short}"))
                             };
                             self.clock.record(&ActionClock {
@@ -3695,13 +4795,13 @@ impl PiDiveRuntime {
                                 note: trace_note,
                             });
 
-                            // Track repeated clicks at the same spot (within 16px) so the model knows when to change tactics.
                             let mut repeat_click_note = String::new();
-                            if cmd_ok && matches!(cmd.verb.as_str(), "click" | "double") {
-                                let pt = (cmd.int("x"), cmd.int("y"));
+                            if cmd_ok && matches!(exec_cmd.verb.as_str(), "click" | "double") {
+                                let pt = (exec_cmd.int("x"), exec_cmd.int("y"));
                                 turn_last_click_pt = Some(pt);
-                                let times = if let Some(entry) =
-                                    click_counts.iter_mut().find(|e| close_click_point((e.0, e.1), pt))
+                                let times = if let Some(entry) = click_counts
+                                    .iter_mut()
+                                    .find(|e| close_click_point((e.0, e.1), pt))
                                 {
                                     entry.2 += 1;
                                     entry.2
@@ -3711,28 +4811,34 @@ impl PiDiveRuntime {
                                 };
                                 if times > 1 {
                                     repeat_click_note = format!(
-                                        " [note: clicked this same spot {times} times now; if nothing happens, try a shortcut, menu, or different approach]"
+                                        " [note: clicked this same spot {times} times now; if nothing happens, try `press #N`, `press \"Name\"`, a shortcut, or different approach]"
                                     );
                                 }
-                            } else if cmd_ok && cmd.verb == "el_press" {
-                                if let Some(hit) = self.resolve_hit_element(&cmd, &elements) {
+                            } else if cmd_ok && exec_cmd.verb == "el_press" {
+                                if let Some(ref hit) = step_target_el {
                                     turn_last_click_pt = Some(hit.center());
+                                    let rk = readback::role_key(&hit.role);
+                                    if matches!(rk.as_str(), "statictext" | "text" | "label")
+                                        && hit.w > 0
+                                        && hit.h > 0
+                                    {
+                                        turn_last_row_rect = Some([hit.x, hit.y, hit.w, hit.h]);
+                                    }
                                 }
                             }
 
-                            // Keep ordinary non-sensitive typed text visible to the model so it remembers what it typed!
-                            // Only mask passwords / credentials / payment inputs.
-                            let safe_log = if matches!(cmd.verb.as_str(), "type" | "el_type") {
-                                let hit = self.resolve_hit_element(&cmd, &elements);
-                                let is_sensitive = hit.is_some_and(|e| e.is_password())
+                            let is_sensitive_type = matches!(exec_cmd.verb.as_str(), "type" | "el_type")
+                                && (step_target_el.as_ref().is_some_and(|e| e.is_password())
                                     || outcome.contains("secure_field")
                                     || outcome.contains("password")
                                     || outcome.contains("credential")
-                                    || outcome.contains("payment");
-                                if is_sensitive {
+                                    || outcome.contains("payment"));
+
+                            let safe_log = if matches!(exec_cmd.verb.as_str(), "type" | "el_type") {
+                                if is_sensitive_type {
                                     format!(
                                         "{} -> {}",
-                                        typed_summary(cmd.str_arg("text").unwrap_or(""), &outcome),
+                                        typed_summary(exec_cmd.str_arg("text").unwrap_or(""), &outcome),
                                         outcome
                                     )
                                 } else {
@@ -3747,43 +4853,90 @@ impl PiDiveRuntime {
                             history.push(safe_log.clone());
                             self.append_task_step(task_id, safe_log);
 
-                            // SayHand executor barrier: do not consume another streamed
-                            // action from this answer against the old screenshot. The
-                            // normal post-turn settle below will capture the fresh frame;
-                            // the next planner turn then decides the next action from it.
-                            if cmd_ok
-                                && needs_action_barrier(&cmd)
-                                && !provider.is_demo
-                                && !matches!(mode, Mode::DryRun | Mode::Guide)
-                            {
-                                turn_action_barrier = true;
-                            }
+                            if exec_cmd.is_mutating() || exec_cmd.verb == "open" {
+                                turn_outcome.acts.push(rec_key.clone());
+                                turn_outcome.verbs.push(cmd.verb.clone());
+                                ran_records.push(RanRecord {
+                                    turn,
+                                    verb: cmd.verb.clone(),
+                                    ok: cmd_ok,
+                                    asked: outcome.contains("confirm"),
+                                    element: step_target_el.clone(),
+                                    text: if is_sensitive_type {
+                                        String::new()
+                                    } else {
+                                        exec_cmd.str_arg("text").unwrap_or("").to_string()
+                                    },
+                                    keys: if exec_cmd.verb == "press" {
+                                        exec_cmd.keys_arg()
+                                    } else {
+                                        Vec::new()
+                                    },
+                                    table: (turn == 1 && ran_records.is_empty())
+                                        .then(|| turn_start_elements.clone()),
+                                });
 
-                            if cmd.is_mutating() || cmd.verb == "open" {
                                 if cmd_ok {
                                     any_acted = true;
                                     ever_acted = true;
                                     total_mutating_actions = total_mutating_actions.saturating_add(1);
+                                    turn_steps_executed += 1;
                                     if matches!(
-                                        cmd.verb.as_str(),
+                                        exec_cmd.verb.as_str(),
                                         "click"
                                             | "double"
                                             | "el_press"
                                             | "open"
                                             | "type"
                                             | "el_type"
-                                    ) || (cmd.verb == "press"
-                                        && cmd.keys_arg().iter().any(|k| k == "return"))
+                                    ) || (exec_cmd.verb == "press"
+                                        && exec_cmd.keys_arg().iter().any(|k| k == "return"))
                                     {
                                         turn_expect_change = true;
                                     }
                                     if let Some(ref mut rec) = recorder {
-                                        let hit = self.resolve_hit_element(&cmd, &elements);
-                                        rec.acknowledge(&cmd, hit);
+                                        rec.acknowledge(&exec_cmd, step_target_el.as_ref());
+                                    }
+
+                                    // Freefall Per-Step Act-Then-Read-Back (`readback.py` parity)
+                                    if s.per_step_readback
+                                        && !provider.is_demo
+                                        && !matches!(mode, Mode::DryRun | Mode::Guide)
+                                    {
+                                        let focus_before = step_before_table
+                                            .focused_element()
+                                            .map(|(_, e)| e);
+                                        if let Some(rb_kind) = readback::kind_of(&exec_cmd, focus_before) {
+                                            let (rb_res, fresh_tbl) = self
+                                                .run_step_readback(
+                                                    &exec_cmd,
+                                                    rb_kind,
+                                                    step_target_el.as_ref(),
+                                                    binding,
+                                                    &frame,
+                                                    &step_before_table,
+                                                    before_act_jpeg.as_deref(),
+                                                    step_before_fg,
+                                                    is_sensitive_type,
+                                                    &cancel,
+                                                )
+                                                .await;
+                                            live_elements = fresh_tbl;
+                                            if !rb_res.feedback.is_empty() {
+                                                history.push(rb_res.feedback.clone());
+                                                self.record_task_step_quiet(
+                                                    task_id,
+                                                    format!("回读反馈：{}", rb_res.feedback),
+                                                );
+                                            }
+                                            if rb_res.failed() {
+                                                turn_mutating_failed = true;
+                                                break;
+                                            }
+                                        }
                                     }
                                 } else {
-                                    // Freefall `stops_on_refused_line`: abort the rest of this turn's lines
-                                    // immediately so follow-up keystrokes or premature `done` never execute blindly!
+                                    turn_outcome.refused.insert(rec_key, outcome.clone());
                                     turn_mutating_failed = true;
                                     let low_out = outcome.to_ascii_lowercase();
                                     if self.backend.platform() == Platform::Windows
@@ -3797,13 +4950,10 @@ impl PiDiveRuntime {
                                     break;
                                 }
                             }
-                            if turn_action_barrier {
-                                break;
-                            }
                         }
                     }
                 }
-                if turn_done || turn_mutating_failed || turn_wait_screen || turn_action_barrier {
+                if turn_done || turn_mutating_failed || turn_wait_screen || turn_stop_stream {
                     if let Some(handle) = stream_task.take() {
                         handle.abort();
                     }
@@ -3816,7 +4966,6 @@ impl PiDiveRuntime {
             }
             prev_turn_had_rejected = turn_had_rejected;
 
-            // Record this turn's assistant output in multi-turn conversation memory.
             let assistant_turn_text = if !executed_lines_for_assistant.is_empty() {
                 executed_lines_for_assistant.join("\n")
             } else {
@@ -3844,19 +4993,18 @@ impl PiDiveRuntime {
             );
 
             if cancel.is_cancelled() {
-                return;
+                return None;
             }
 
             let eff_act_start_t =
                 turn_act_start_t.unwrap_or_else(|| self.started_at.elapsed().as_secs_f64());
 
-            // If `wait screen` was requested, patiently wait for loading/animation to finish without counting as failure.
             if turn_wait_screen && !provider.is_demo && !matches!(mode, Mode::DryRun | Mode::Guide) {
                 let (changed, settled) = self
                     .wait_for_screen_long(eff_act_start_t, &turn_churn, &cancel)
                     .await;
                 if cancel.is_cancelled() {
-                    return;
+                    return None;
                 }
                 carried_obs = settled;
                 no_change_streak = 0;
@@ -3869,64 +5017,95 @@ impl PiDiveRuntime {
                 continue;
             }
 
-            // If pre-click drift guard aborted a stale click, immediately proceed to next turn with fresh screenshot.
             if turn_drifted_abort {
                 continue;
             }
 
-            // If Windows Background mode was repeatedly blocked by Win32 background limitations, stop early with clear guidance.
             if turn_win_bg_limitation {
                 win_bg_blocked_count += 1;
                 if win_bg_blocked_count >= 2 || turn == max_turns {
                     let msg = "当前处于「后台默默干」模式，Windows 限制后台模式无法向浏览器/网页发送组合快捷键或打字。请点击悬浮球下方切换到「驾驶接管」模式后再试，就能直接帮你操作啦！".to_string();
                     self.record_past_task(&effective_request, &scratch_notes, &history, "needs_drive");
-                    self.finish_task(task_id, "failed", "needs_drive", msg, final_answer, None);
-                    return;
+                    return Some(SingleTaskOutcome {
+                        state: "failed".into(),
+                        outcome: "needs_drive".into(),
+                        summary: msg,
+                        answer: final_answer,
+                        routine_candidate: None,
+                    });
                 }
             }
 
-            // Smart screen settle + direct before/after pixel diff + Red-Ring Press Zoom feedback on no-change clicks!
+            // Smart screen settle + row-band redraw check + direct before/after pixel diff + Red-Ring Press Zoom
             let mut screen_changed = true;
             if any_acted && !provider.is_demo && !matches!(mode, Mode::DryRun | Mode::Guide) {
                 let eff_act_instant = turn_act_instant.unwrap_or_else(Instant::now);
                 let next_cap_w = s.max_width.clamp(640, 1088);
-                let (ring_changed, settled) = self
+                let (ring_changed, mut settled) = self
                     .wait_for_screen_settle(
                         eff_act_start_t,
                         eff_act_instant,
                         &turn_churn,
                         any_opened,
                         next_cap_w,
-                        pure_visual_drive,
+                        skip_uia,
                         &cancel,
                     )
                     .await;
                 if cancel.is_cancelled() {
-                    return;
+                    return None;
                 }
+                // Freefall `redraw.py` parity: when clicking a static-text row inside a menu/popover,
+                // wait briefly up to REDRAW_WAIT_MS if the checkbox/checkmark band hasn't repainted yet.
+                if let (Some(row_rect), Some(pre_jpg)) = (turn_last_row_rect, before_act_jpeg.as_deref()) {
+                    let already_repainted = settled.as_ref().is_some_and(|(pf, _)| {
+                        redraw::band_changed(pre_jpg, &pf.jpeg_bytes, row_rect, turn_last_click_pt)
+                    });
+                    if !already_repainted {
+                        tokio::select! {
+                            _ = cancel.cancelled() => return None,
+                            _ = tokio::time::sleep(Duration::from_millis(redraw::REDRAW_QUIET_MS)) => {}
+                        }
+                        let rt_rd = self.clone();
+                        if let Ok(Ok((f2, e2, _))) = tokio::task::spawn_blocking(move || {
+                            rt_rd.observe_with_options(Some(next_cap_w), skip_uia)
+                        })
+                        .await
+                        {
+                            settled = Some((f2, e2));
+                        }
+                    }
+                }
+
                 let direct_changed = match (before_act_jpeg.as_deref(), settled.as_ref()) {
-                    (Some(pre_jpg), Some((post_f, _))) if post_f.width == frame.width && post_f.height == frame.height => {
+                    (Some(pre_jpg), Some((post_f, _)))
+                        if post_f.width == frame.width && post_f.height == frame.height =>
+                    {
                         frames_visibly_differ(pre_jpg, &post_f.jpeg_bytes, turn_last_click_pt)
                     }
                     _ => ring_changed,
                 };
-                screen_changed = direct_changed;
+                let ax_changed = settled.as_ref().is_some_and(|(_, post_e)| {
+                    !turn_start_elements.elements.is_empty()
+                        && !post_e.elements.is_empty()
+                        && readback::table_signature(&turn_start_elements)
+                            != readback::table_signature(post_e)
+                });
+                screen_changed = direct_changed || ax_changed;
                 carried_obs = settled;
 
                 if turn_expect_change && !screen_changed {
                     no_change_streak += 1;
-                    // Queue an enlarged red-ring close-up around the last clicked point (with source dimensions
-                    // so upgrading from 1088p -> 1920p sharp retry keeps sub-pixel ring accuracy!).
                     if let Some(pt) = turn_last_click_pt {
                         pending_press_zoom = Some((pt.0, pt.1, frame.width, frame.height));
                     }
                     let warn = if turn_last_click_pt.is_some() {
                         format!(
-                            "WARNING: Screen did NOT visibly change after your last click (streak {no_change_streak}/4). An enlarged RED-RING close-up of your exact click spot is attached next turn — inspect whether you missed by a few pixels, hit an inactive area, or should try a keyboard shortcut / different entry."
+                            "WARNING: Screen did NOT visibly change after your last click (streak {no_change_streak}/4). An enlarged RED-RING close-up of your exact click spot is attached next turn — inspect whether you missed by a few pixels, hit an inactive area, or should try `press #N` / `press \"Name\"` / keyboard shortcut."
                         )
                     } else {
                         format!(
-                            "WARNING: Screen did NOT visibly change after the last action(s) (streak {no_change_streak}/4). Do NOT claim done; try another approach (e.g. clicking an exact target, keyboard shortcut, scrolling, or `open \"https://...\"`)."
+                            "WARNING: Screen did NOT visibly change after the last action(s) (streak {no_change_streak}/4). Do NOT claim done; try another approach (e.g. `press \"Name\"`, keyboard shortcut, scrolling, or `open \"https://...\"`)."
                         )
                     };
                     history.push(warn);
@@ -3946,16 +5125,81 @@ impl PiDiveRuntime {
                             "连续 4 轮操作后屏幕画面都没有发生变化，未能完成该操作，请检查目标窗口是否在前台或换一种说法再试。".to_string()
                         };
                         self.record_past_task(&effective_request, &scratch_notes, &history, "no_change");
-                        self.finish_task(task_id, "failed", "no_change", msg, final_answer, None);
-                        return;
+                        return Some(SingleTaskOutcome {
+                            state: "failed".into(),
+                            outcome: "no_change".into(),
+                            summary: msg,
+                            answer: final_answer,
+                            routine_candidate: None,
+                        });
                     }
                 } else {
                     no_change_streak = 0;
                 }
             }
 
-            // Anti-hallucination verification before accepting `done`:
-            // 1. Refuse `done` if only overlay drawings were emitted for an acting task.
+            // Freefall Recover engine: detect stuck loops, track dead lines, and inject recovery guidance
+            if !turn_outcome.acts.is_empty() || !turn_outcome.refused.is_empty() {
+                turn_outcome.changed = screen_changed;
+                let verdict = recover_engine.end_turn(turn_outcome);
+                for fb in verdict.feedback {
+                    history.push(fb);
+                }
+                if let Some(stuck_why) = verdict.stuck {
+                    if !turn_done {
+                        let msg = format!("检测到操作陷入原地循环（{stuck_why}），已自动停止。");
+                        self.record_past_task(&effective_request, &scratch_notes, &history, "stuck");
+                        return Some(SingleTaskOutcome {
+                            state: "failed".into(),
+                            outcome: "stuck".into(),
+                            summary: msg,
+                            answer: final_answer,
+                            routine_candidate: None,
+                        });
+                    }
+                }
+            }
+
+            // Freefall `table_proof` fast verified early-done (saves an entire extra LLM turn on pure searches & pause!)
+            if !turn_done
+                && any_acted
+                && !turn_mutating_failed
+                && !provider.is_demo
+                && !matches!(mode, Mode::DryRun | Mode::Guide)
+                && !done_check::risky_task(&effective_request)
+                && !done_check::has_pending_plan_words(&raw_turn_text)
+                && !done_check::retyped_same_append(&ran_records)
+            {
+                if let Some((_, ref post_el)) = carried_obs {
+                    if done_check::pause_proved(&effective_request, &ran_records, post_el) {
+                        self.record_past_task(&effective_request, &scratch_notes, &history, "completed");
+                        return Some(SingleTaskOutcome {
+                            state: "done".into(),
+                            outcome: "completed".into(),
+                            summary: "已暂停播放".into(),
+                            answer: final_answer,
+                            routine_candidate: None,
+                        });
+                    }
+                    if done_check::search_proved(
+                        &effective_request,
+                        &ran_records,
+                        post_el,
+                        start_table.as_ref(),
+                    ) {
+                        self.record_past_task(&effective_request, &scratch_notes, &history, "completed");
+                        return Some(SingleTaskOutcome {
+                            state: "done".into(),
+                            outcome: "completed".into(),
+                            summary: "已完成搜索并显示结果页".into(),
+                            answer: final_answer,
+                            routine_candidate: None,
+                        });
+                    }
+                }
+            }
+
+            // Anti-hallucination & Freefall Done Verification suite before accepting `done`:
             if turn_done {
                 if mode != Mode::Guide && !ever_acted && !ever_said_or_answered && turn_had_draw {
                     turn_done = false;
@@ -3965,8 +5209,6 @@ impl PiDiveRuntime {
                 }
             }
 
-            // 2. Refuse premature same-turn `done` right after an unverified mutating action (0ms check!):
-            // force one fresh-screenshot turn so the planner itself sees and verifies the real outcome.
             if turn_done
                 && any_acted
                 && turn_expect_change
@@ -3981,9 +5223,6 @@ impl PiDiveRuntime {
                 );
             }
 
-            // 2b. Compound Multi-Step Completion Guard:
-            // If the user explicitly asked for 2+ sequential steps (e.g. "先把当前窗口叉掉，然后点右上角退出"),
-            // never accept `done` after only 1 mutating action without forcing a careful check of the remaining step(s)!
             if turn_done
                 && !compound_guard_used
                 && total_mutating_actions <= 1
@@ -4003,8 +5242,50 @@ impl PiDiveRuntime {
                 );
             }
 
-            // 3. Optional fast dedicated-decider visual check (only when user explicitly configured a dedicated decider model;
-            // avoids wasting 5-8s and false rejections from a stateless re-call of the same slow planner model).
+            // Freefall `done_state` + `done_proof` + `done_recheck` + `setting_value` verification (bounded to 2 send-backs)
+            if turn_done
+                && !provider.is_demo
+                && !matches!(mode, Mode::DryRun | Mode::Guide)
+                && done_sent_back < 2
+                && turn < max_turns
+            {
+                let check_table = carried_obs
+                    .as_ref()
+                    .map(|(_, e)| e)
+                    .unwrap_or(&live_elements);
+                let mut reject_fb: Option<String> = None;
+                if let Some((_why, fb)) =
+                    done_check::check_done_state(&effective_request, start_url.as_deref(), check_table)
+                {
+                    reject_fb = Some(fb);
+                } else if let Some(fb) = done_check::check_done_contradictions(
+                    &effective_request,
+                    &done_summary,
+                    &ran_records,
+                    check_table,
+                ) {
+                    reject_fb = Some(fb);
+                } else if done_check::is_setting_task_heuristic(&effective_request) {
+                    if let Some(why) = self
+                        .verify_setting_state(&provider, &effective_request, check_table)
+                        .await
+                    {
+                        reject_fb = Some(format!(
+                            "You wrote done, but the live control state contradicts it: {why}. Check the element list value (= 1 on, = 0 off) and set the control to the requested state before writing done."
+                        ));
+                    }
+                }
+                if let Some(fb) = reject_fb {
+                    done_sent_back += 1;
+                    turn_done = false;
+                    history.push(fb.clone());
+                    self.append_task_step(
+                        task_id,
+                        format!("完成核验未通过（第 {done_sent_back} 次）：已打回继续修正"),
+                    );
+                }
+            }
+
             let has_dedicated_decider = s
                 .decider_override
                 .as_deref()
@@ -4042,7 +5323,7 @@ impl PiDiveRuntime {
                         .await
                     {
                         if cancel.is_cancelled() {
-                            return;
+                            return None;
                         }
                         if !verified && conf >= 0.75 {
                             let note = format!(
@@ -4060,15 +5341,13 @@ impl PiDiveRuntime {
                                     "未能确认任务已完成（当前屏幕显示：{reason}）。"
                                 );
                                 self.record_past_task(&effective_request, &scratch_notes, &history, "unverified");
-                                self.finish_task(
-                                    task_id,
-                                    "failed",
-                                    "unverified",
-                                    msg,
-                                    final_answer,
-                                    None,
-                                );
-                                return;
+                                return Some(SingleTaskOutcome {
+                                    state: "failed".into(),
+                                    outcome: "unverified".into(),
+                                    summary: msg,
+                                    answer: final_answer,
+                                    routine_candidate: None,
+                                });
                             }
                         }
                     }
@@ -4081,19 +5360,15 @@ impl PiDiveRuntime {
                     .and_then(|r| r.finish("done", &effective_request))
                     .and_then(|r| serde_json::to_value(r).ok());
                 self.record_past_task(&effective_request, &scratch_notes, &history, "completed");
-                self.finish_task(
-                    task_id,
-                    "done",
-                    "completed",
-                    done_summary,
-                    final_answer,
-                    candidate,
-                );
-                return;
+                return Some(SingleTaskOutcome {
+                    state: "done".into(),
+                    outcome: "completed".into(),
+                    summary: done_summary,
+                    answer: final_answer,
+                    routine_candidate: candidate,
+                });
             }
 
-            // Rescue genuine conversational plain-text replies (ONLY when the model emitted
-            // natural prose with ZERO command verbs and ZERO syntax-rejected command lines).
             if !turn_had_cmd && !turn_had_rejected && final_answer.is_none() {
                 let natural = strip_think_and_fences(&raw_turn_text);
                 if !natural.is_empty() {
@@ -4101,37 +5376,95 @@ impl PiDiveRuntime {
                         text: natural.clone(),
                     });
                     self.record_past_task(&effective_request, &scratch_notes, &history, "replied");
-                    self.finish_task(
-                        task_id,
-                        "done",
-                        "completed",
-                        natural.clone(),
-                        Some(natural),
-                        None,
-                    );
-                    return;
+                    return Some(SingleTaskOutcome {
+                        state: "done".into(),
+                        outcome: "completed".into(),
+                        summary: natural.clone(),
+                        answer: Some(natural),
+                        routine_candidate: None,
+                    });
                 }
             }
-            if mode == Mode::Guide || (needs_input && !any_acted) {
+
+            // Freefall `say_turn.py` parity: distinguish confirmation ask vs progress narration vs genuine user question!
+            if needs_input && !any_acted && mode != Mode::Guide {
+                if let Some(ask_line) = done_check::said_confirm_ask(&turn_saids, &effective_request) {
+                    let synth_cmd = Command {
+                        verb: "say".into(),
+                        args: serde_json::Map::new(),
+                        raw: ask_line.clone(),
+                        index: 0,
+                        source: None,
+                        draw: None,
+                    };
+                    let approved = self
+                        .request_user_confirmation(
+                            &synth_cmd,
+                            ask_line,
+                            0.85,
+                            &frame,
+                            None,
+                            task_id,
+                            task_generation,
+                        )
+                        .await;
+                    if approved {
+                        history.push(
+                            "The user confirmed your question — proceed with the requested action now."
+                                .into(),
+                        );
+                        self.append_task_step(task_id, "用户已确认，继续执行后续操作".into());
+                        continue;
+                    } else {
+                        self.record_past_task(&effective_request, &scratch_notes, &history, "stopped");
+                        return Some(SingleTaskOutcome {
+                            state: "stopped".into(),
+                            outcome: "stopped".into(),
+                            summary: "用户取消了该操作".into(),
+                            answer: final_answer,
+                            routine_candidate: None,
+                        });
+                    }
+                }
+                if done_check::is_narration_only(&turn_saids, &effective_request)
+                    && !say_narration_retried
+                    && turn < max_turns
+                {
+                    say_narration_retried = true;
+                    history.push(done_check::SAY_ONLY_FEEDBACK.into());
+                    self.record_task_step_quiet(
+                        task_id,
+                        "检测到仅口头播报未执行动作，自动提醒模型立即下发操作指令".into(),
+                    );
+                    continue;
+                }
+                let summary = final_answer
+                    .clone()
+                    .unwrap_or_else(|| "需要你补充信息或确认后再继续".into());
+                self.record_past_task(&effective_request, &scratch_notes, &history, "needs_input");
+                return Some(SingleTaskOutcome {
+                    state: "done".into(),
+                    outcome: "needs_input".into(),
+                    summary,
+                    answer: final_answer,
+                    routine_candidate: None,
+                });
+            }
+
+            if mode == Mode::Guide {
                 let summary = final_answer
                     .clone()
                     .unwrap_or_else(|| "已在屏幕上标注说明，等待你的下一步操作".into());
-                self.record_past_task(&effective_request, &scratch_notes, &history, "needs_input");
-                self.finish_task(
-                    task_id,
-                    "done",
-                    if mode == Mode::Guide {
-                        "completed"
-                    } else {
-                        "needs_input"
-                    },
+                self.record_past_task(&effective_request, &scratch_notes, &history, "completed");
+                return Some(SingleTaskOutcome {
+                    state: "done".into(),
+                    outcome: "completed".into(),
                     summary,
-                    final_answer,
-                    None,
-                );
-                return;
+                    answer: final_answer,
+                    routine_candidate: None,
+                });
             }
-            // Dry-run single-turn summary
+
             if mode == Mode::DryRun {
                 let summary = final_answer.clone().unwrap_or_else(|| {
                     if turn_cmds_sig.is_empty() && turn_had_rejected {
@@ -4140,11 +5473,15 @@ impl PiDiveRuntime {
                         format!("试跑规划完成（共 {} 步，未真实操作键鼠）", turn_cmds_sig.len())
                     }
                 });
-                self.finish_task(task_id, "done", "completed", summary, final_answer, None);
-                return;
+                return Some(SingleTaskOutcome {
+                    state: "done".into(),
+                    outcome: "completed".into(),
+                    summary,
+                    answer: final_answer,
+                    routine_candidate: None,
+                });
             }
-            // Smarter repeat-turn guard: allow repeated scrolling / paging and only stop when the exact
-            // same non-scroll sequence repeats 3 times in a row without making progress!
+
             let cur_sig = turn_cmds_sig.join(" | ");
             if !cur_sig.is_empty()
                 && !turn_all_scrolls
@@ -4157,8 +5494,13 @@ impl PiDiveRuntime {
                 if same_sig_streak >= 2 && (!screen_changed || turn_mutating_failed) {
                     let summary = "连续多轮重复执行相同动作但画面未产生预期变化，已自动停止，避免空转。".to_string();
                     self.record_past_task(&effective_request, &scratch_notes, &history, "stuck");
-                    self.finish_task(task_id, "failed", "stuck", summary, final_answer, None);
-                    return;
+                    return Some(SingleTaskOutcome {
+                        state: "failed".into(),
+                        outcome: "stuck".into(),
+                        summary,
+                        answer: final_answer,
+                        routine_candidate: None,
+                    });
                 }
             } else {
                 same_sig_streak = 0;
@@ -4169,21 +5511,18 @@ impl PiDiveRuntime {
                 refused_turns_in_row += 1;
                 if refused_turns_in_row >= 4 {
                     self.record_past_task(&effective_request, &scratch_notes, &history, "stopped");
-                    self.finish_task(
-                        task_id,
-                        "stopped",
-                        "stopped",
-                        "连续 4 轮操作被安全门禁拒绝或执行失败，已自动停止".into(),
-                        final_answer,
-                        None,
-                    );
-                    return;
+                    return Some(SingleTaskOutcome {
+                        state: "stopped".into(),
+                        outcome: "stopped".into(),
+                        summary: "连续 4 轮操作被安全门禁拒绝或执行失败，已自动停止".into(),
+                        answer: final_answer,
+                        routine_candidate: None,
+                    });
                 }
             } else {
                 refused_turns_in_row = 0;
             }
 
-            // If we didn't already run smart settle (e.g. demo mode or non-mutating turn), brief pause before next turn.
             if !any_acted || provider.is_demo {
                 let settle_ms = if any_opened { 1200 } else { 200 };
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
@@ -4191,14 +5530,13 @@ impl PiDiveRuntime {
         }
 
         self.record_past_task(&effective_request, &scratch_notes, &history, "max_turns");
-        self.finish_task(
-            task_id,
-            "failed",
-            "max_turns",
-            format!("已达到最大轮次 ({max_turns}) 仍未确认完成，已自动停止"),
-            final_answer,
-            None,
-        );
+        Some(SingleTaskOutcome {
+            state: "failed".into(),
+            outcome: "max_turns".into(),
+            summary: format!("已达到最大轮次 ({max_turns}) 仍未确认完成，已自动停止"),
+            answer: final_answer,
+            routine_candidate: None,
+        })
     }
 
     fn resolve_hit_element<'a>(
@@ -4886,6 +6224,7 @@ impl PiDiveRuntime {
             let mut last_user_heard: Option<Instant> = None;
             let mut last_tool_call_at: Option<Instant> = None;
             let mut utterance_dispatched = false;
+            let mut echo_guard = crate::live_echo::TranscriptEcho::default();
             let mut watchdog_tick = tokio::time::interval(Duration::from_millis(200));
             watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -5073,6 +6412,7 @@ impl PiDiveRuntime {
                             }
                             LiveEvent::Transcript { role, text, r#final } => {
                                 if !text.trim().is_empty() {
+                                    let now_s = rt.started_at.elapsed().as_secs_f64();
                                     Self::append_live_trace(
                                         &ts_ev.trace_path,
                                         json!({
@@ -5083,7 +6423,24 @@ impl PiDiveRuntime {
                                             "final": r#final,
                                         }),
                                     );
-                                    if role == "user" {
+                                    if role == "assistant" {
+                                        echo_guard.note(text, now_s, true);
+                                    } else if role == "user" {
+                                        // Freefall `live/echo.py` parity: drop speaker-to-mic echoes and question tails
+                                        // BEFORE watchdog dispatch or turnaround (stop words are never dropped!).
+                                        let piece_verdict = echo_guard.verdict(text, now_s);
+                                        if piece_verdict != crate::live_echo::EchoVerdict::User {
+                                            Self::append_live_trace(
+                                                &ts_ev.trace_path,
+                                                json!({
+                                                    "ts": chrono::Utc::now().timestamp_millis(),
+                                                    "event": "live_echo_suppressed",
+                                                    "verdict": format!("{piece_verdict:?}"),
+                                                    "text": text,
+                                                }),
+                                            );
+                                            continue;
+                                        }
                                         let now = Instant::now();
                                         if last_user_heard.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(1600)) {
                                             user_utterance.clear();
@@ -5097,6 +6454,21 @@ impl PiDiveRuntime {
                                             user_utterance.push_str(text);
                                             text.len()
                                         };
+                                        let full_verdict = echo_guard.verdict(&user_utterance, now_s);
+                                        if full_verdict != crate::live_echo::EchoVerdict::User {
+                                            Self::append_live_trace(
+                                                &ts_ev.trace_path,
+                                                json!({
+                                                    "ts": chrono::Utc::now().timestamp_millis(),
+                                                    "event": "live_echo_suppressed",
+                                                    "verdict": format!("{full_verdict:?}"),
+                                                    "text": user_utterance,
+                                                }),
+                                            );
+                                            user_utterance.clear();
+                                            utterance_dispatched = true;
+                                            continue;
+                                        }
                                         last_user_heard = Some(now);
                                         if !sayhand_phrases::is_tail(text) {
                                             utterance_dispatched = false;
@@ -5142,6 +6514,7 @@ impl PiDiveRuntime {
                                 }
                             }
                             LiveEvent::ToolCall { call_id, name, arguments } => {
+                                ts_ev.trigger_burst();
                                 if matches!(
                                     name.as_str(),
                                     "operate" | "open_app" | "control" | "act" | "task" | "draw"
@@ -5277,24 +6650,26 @@ impl PiDiveRuntime {
             }
         }
 
-        // Periodic privacy-safe screen frame feeder (~1 fps when changed + instant post-action kick + 60s keepalive, 1024px wide)
+        // Adaptive Freefall-parity screen frame feeder:
+        // 500ms burst for 2.2s after tool calls -> 1000ms active -> 3000ms idle -> 60s keepalive (1024px wide).
         let rt_cap = self.clone();
         let tx_frames = inb_tx;
         let c_cap = cancel;
         let trace_cap = trace_path;
+        let state_cap = tool_state.clone();
         let kick_cap = tool_state.frame_kick.clone();
         tokio::spawn(async move {
             let mut prev: Option<image::DynamicImage> = None;
             let mut last_sent = Instant::now() - Duration::from_secs(120);
-            let mut ticker = tokio::time::interval(Duration::from_millis(950));
             loop {
+                let cadence = state_cap.frame_cadence();
                 let forced_kick = tokio::select! {
                     _ = c_cap.cancelled() => break,
                     _ = kick_cap.notified() => true,
-                    _ = ticker.tick() => false,
+                    _ = tokio::time::sleep(cadence) => false,
                 };
-                if forced_kick && last_sent.elapsed() < Duration::from_millis(320) {
-                    tokio::time::sleep(Duration::from_millis(260)).await;
+                if forced_kick && last_sent.elapsed() < Duration::from_millis(280) {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
                 }
                 let rt_inner = rt_cap.clone();
                 let cap_res = tokio::task::spawn_blocking(move || rt_inner.capture_live_frame_jpeg(1024)).await;
@@ -5302,7 +6677,7 @@ impl PiDiveRuntime {
                     if let Ok(img) = image::load_from_memory(&jpeg_bytes) {
                         let changed = crate::live::frame_diff_fraction(prev.as_ref(), &img) >= 0.012;
                         let keepalive_due = last_sent.elapsed() >= Duration::from_secs(60);
-                        if prev.is_none() || changed || keepalive_due || (forced_kick && last_sent.elapsed() >= Duration::from_millis(450)) {
+                        if prev.is_none() || changed || keepalive_due || (forced_kick && last_sent.elapsed() >= Duration::from_millis(400)) {
                             let kb = jpeg_bytes.len() / 1024;
                             if tx_frames.send(LiveInbound::ScreenJpeg(jpeg_bytes)).is_ok() {
                                 last_sent = Instant::now();
@@ -5426,14 +6801,22 @@ impl PiDiveRuntime {
                                         "event": "task_finished",
                                         "taskId": tid,
                                         "state": cur.state,
+                                        "outcome": cur.outcome,
                                         "summary": summary,
                                     }),
                                 );
-                                let status_zh = match cur.state.as_str() {
-                                    "done" => "双手已完成",
-                                    "failed" => "双手执行失败",
-                                    "paused" => "双手已暂停",
-                                    _ => "双手已停止",
+                                let status_zh = match cur.outcome.as_deref() {
+                                    Some("needs_input") => {
+                                        "双手向用户提问，尚未执行任何动作，请直接转达该问题并等待用户回答"
+                                    }
+                                    Some("needs_drive") => "需要切换驾驶模式，尚未执行",
+                                    Some("partial") => "任务清单部分完成",
+                                    _ => match cur.state.as_str() {
+                                        "done" => "双手已完成",
+                                        "failed" => "双手执行失败",
+                                        "paused" => "双手已暂停",
+                                        _ => "双手已停止",
+                                    },
                                 };
                                 let note = format!(
                                     "[{status_zh}] 任务 #{tid}：{summary}"
@@ -5475,9 +6858,10 @@ impl PiDiveRuntime {
             .map_err(|_| "live channel closed".into())
     }
 
-    /// Two-tier Freefall-parity target resolver for Live mode (`@"description"` & `find`):
-    /// Tier 1: Accessibility tree fuzzy match (instant, 0ms, supports Chinese/English/ordinals)
-    /// Tier 2: Fast Vision Grounding via Gemini Flash (auto-discovered, pooled TLS, ~0.5s) or active Pi-Dive vision model.
+    /// Three-tier Freefall-parity target resolver for Live mode (`live/resolve.py` parity):
+    /// Tier 1: Accessibility tree fuzzy match (`ax`, 0ms, with brief retry if freshly navigating)
+    /// Tier 2: Text-only Decider choice over numbered UIA rows (`ax+choice`, ~250ms, zero pixel upload!)
+    /// Tier 3: Fast Vision Grounding via Gemini Flash (`gemini-grounder`) or active vision model (`model-grounder`).
     /// Also returns `(frame, elements)` so `act` can execute immediately without a duplicate `observe()`.
     async fn resolve_live_target(
         &self,
@@ -5490,7 +6874,14 @@ impl PiDiveRuntime {
         if clean.is_empty() {
             return Ok(None);
         }
-        let (frame, elements, _) = self.observe()?;
+        let (mut frame, mut elements, _) = self.observe()?;
+        if elements.elements.is_empty() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok((f2, e2, _)) = self.observe() {
+                frame = f2;
+                elements = e2;
+            }
+        }
 
         // Tier 1: Accessibility / UIA match (free, instant)
         if let Some((_, el)) = elements.find_by_description(clean) {
@@ -5500,7 +6891,99 @@ impl PiDiveRuntime {
             return Ok(Some((ref_id, cx, cy, label, "ax".into(), frame, elements)));
         }
 
-        // Tier 2: Gemini Flash visual grounding on the newest screenshot (free tier, ~0.5s, 0-1000 grid)
+        // Tier 2: Freefall `ax+choice` — text-only Decider chooses among live UIA controls (no image upload!)
+        if !elements.elements.is_empty() {
+            if let Some(ref gkey) = gemini_key.filter(|k| !k.trim().is_empty()) {
+                let mut usable: Vec<(u32, &AxElement)> = elements
+                    .elements
+                    .iter()
+                    .filter(|(_, el)| el.w > 0 && el.h > 0 && !el.is_password())
+                    .map(|(&n, el)| (n, el))
+                    .collect();
+                usable.sort_by_key(|(_, el)| (el.y / 8, el.x));
+                usable.truncate(40);
+                if !usable.is_empty() {
+                    let mut options: Vec<String> = usable
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (_, el))| {
+                            let name = el.display_name().unwrap_or("");
+                            format!("{}. {} '{}'", idx + 1, el.role, name.chars().take(48).collect::<String>())
+                        })
+                        .collect();
+                    options.push("none of these".into());
+                    let q = vec![DecisionQuestion {
+                        name: "target".into(),
+                        kind: crate::decider::DecisionKind::Choice,
+                        instructions: format!(
+                            "Elements on screen in reading order. Which option best matches what the user means by \"{clean}\"? Pick \"none of these\" if none match."
+                        ),
+                        options: Some(options.clone()),
+                        levels: None,
+                    }];
+                    if let Ok(ans) = decide_with_gemini_key(gkey, &q, None).await {
+                        if let Some(a) = ans.first() {
+                            if a.confidence >= 0.45 {
+                                if let Some(choice) = a.value.as_str() {
+                                    if !choice.eq_ignore_ascii_case("none of these") {
+                                        let picked = options
+                                            .iter()
+                                            .position(|o| o == choice)
+                                            .and_then(|pos| usable.get(pos).copied())
+                                            .or_else(|| {
+                                                choice
+                                                    .trim()
+                                                    .parse::<usize>()
+                                                    .ok()
+                                                    .and_then(|n| usable.get(n.saturating_sub(1)).copied())
+                                            });
+                                        if let Some((_, el)) = picked {
+                                            let (cx, cy) = el.center();
+                                            let label = el.display_name().unwrap_or(clean).to_string();
+                                            let ref_id = state.remember_ref(cx, cy, label.clone());
+                                            return Ok(Some((
+                                                ref_id,
+                                                cx,
+                                                cy,
+                                                label,
+                                                "ax+choice".into(),
+                                                frame,
+                                                elements,
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some((ref profile, ref key, ref auth)) = wuming_model {
+                if profile.provider != wuming_protocol::ProviderKind::Demo {
+                    let dec = ModelDecider {
+                        ai: &self.ai,
+                        model: profile.clone(),
+                        api_key: key.clone(),
+                        official_auth: auth.clone(),
+                    };
+                    if let Some((_, el)) = dec.choose_element(clean, &elements, 40).await {
+                        let (cx, cy) = el.center();
+                        let label = el.display_name().unwrap_or(clean).to_string();
+                        let ref_id = state.remember_ref(cx, cy, label.clone());
+                        return Ok(Some((
+                            ref_id,
+                            cx,
+                            cy,
+                            label,
+                            "ax+choice".into(),
+                            frame,
+                            elements,
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Tier 3: Gemini Flash visual grounding on the newest screenshot (free tier, ~0.5s, 0-1000 grid)
         if let Some(gkey) = gemini_key.filter(|k| !k.trim().is_empty()) {
             match ground_target_with_gemini(
                 gkey,
@@ -5877,9 +7360,24 @@ impl PiDiveRuntime {
                 let _guard = state.act_lock.lock().await;
                 let line = format!("open {}", crate::commands::quote(target));
                 match self.act_lines_with_context(&[line], None, None).await {
-                    Ok(res) => {
+                    Ok(mut res) => {
+                        let mut status = res.last().cloned().unwrap_or_else(|| "no result".into());
+                        if status.starts_with("error") {
+                            if let Some(url) = fallback_site_for_open(target) {
+                                let site_line = format!("open {}", crate::commands::quote(url));
+                                if let Ok(site_res) = self.act_lines_with_context(&[site_line], None, None).await {
+                                    let site_st = site_res.last().cloned().unwrap_or_default();
+                                    if !live_status_failed(&site_st) {
+                                        res = site_res;
+                                        status = site_st;
+                                    }
+                                }
+                            }
+                        }
+                        if status.starts_with("denied") {
+                            state.note_denial();
+                        }
                         kick_frame(state.frame_kick.clone());
-                        let status = res.last().cloned().unwrap_or_else(|| "no result".into());
                         if live_status_failed(&status) {
                             json!({ "ok": false, "done": res, "error": status })
                         } else {
@@ -5898,6 +7396,12 @@ impl PiDiveRuntime {
                     return json!({
                         "ok": false,
                         "error": format!("act/draw 每次最多 {MAX_ACT_LINES} 条指令，当前传入 {} 条", raw_lines.len())
+                    });
+                }
+                if name == "act" && state.has_denials() {
+                    return json!({
+                        "ok": false,
+                        "error": "skipped: an earlier action in this turn was denied"
                     });
                 }
                 let mode = if name == "draw" { Some(Mode::Guide) } else { None };
@@ -5923,6 +7427,9 @@ impl PiDiveRuntime {
                         Ok(res) => {
                             let status = res.last().cloned().unwrap_or_else(|| "no result".into());
                             done.push(status.clone());
+                            if status.starts_with("denied") {
+                                state.note_denial();
+                            }
                             if live_status_failed(&status) {
                                 return json!({ "ok": false, "done": done, "error": status });
                             }
@@ -5982,7 +7489,7 @@ impl PiDiveRuntime {
                             options: None,
                             levels: None,
                         }],
-                        None,
+                        wuming_model,
                     )
                     .await;
                 match ans {
@@ -6276,16 +7783,16 @@ fn format_instant_reply(
 
     let dry = mode == Mode::DryRun;
     match intent {
-        InstantIntent::Open(target) => {
+        InstantIntent::Open { target, switch } => {
             let (focused, name) = extract_open_outcome(target, out, en);
             if dry {
                 return if en {
-                    format!("Dry-run preview: open {name}")
+                    format!("Dry-run preview: {} {name}", if *switch { "switch to" } else { "open" })
                 } else {
-                    format!("试跑预览：打开 {name}")
+                    format!("试跑预览：{} {name}", if *switch { "切换到" } else { "打开" })
                 };
             }
-            if focused {
+            if focused || *switch {
                 if en {
                     format!("Switched to {name}")
                 } else {
@@ -6295,6 +7802,19 @@ fn format_instant_reply(
                 format!("Opened {name}")
             } else {
                 format!("已打开 {name}")
+            }
+        }
+        InstantIntent::Element { name, .. } => {
+            if dry {
+                if en {
+                    format!("Dry-run preview: press {name}")
+                } else {
+                    format!("试跑预览：点击 {name}")
+                }
+            } else if en {
+                format!("Pressed {name}")
+            } else {
+                format!("已点击 {name}")
             }
         }
         InstantIntent::Scroll { dx, dy, pages } => {
@@ -6422,7 +7942,10 @@ mod instant_reply_tests {
     fn formats_instant_open_without_paths_or_debug_prefixes() {
         let out = r"ok (opened QQ游戏 (C:\Users\Administrator\Desktop\QQ游戏.lnk))";
         let reply = format_instant_reply(
-            &InstantIntent::Open("QQ游戏".into()),
+            &InstantIntent::Open {
+                target: "QQ游戏".into(),
+                switch: false,
+            },
             Mode::Background,
             out,
             "zh",
@@ -6433,7 +7956,10 @@ mod instant_reply_tests {
         let sys_out = "ok (opened 记事本 (notepad.exe))";
         assert_eq!(
             format_instant_reply(
-                &InstantIntent::Open("记事本".into()),
+                &InstantIntent::Open {
+                    target: "记事本".into(),
+                    switch: false,
+                },
                 Mode::Drive,
                 sys_out,
                 "zh",
@@ -6445,7 +7971,10 @@ mod instant_reply_tests {
         let folder_out = r"ok (opened folder C:\Users\Administrator\Desktop)";
         assert_eq!(
             format_instant_reply(
-                &InstantIntent::Open("桌面".into()),
+                &InstantIntent::Open {
+                    target: "桌面".into(),
+                    switch: false,
+                },
                 Mode::Drive,
                 folder_out,
                 "zh",
@@ -6457,7 +7986,10 @@ mod instant_reply_tests {
         let url_out = "ok (opened https://github.com/trending)";
         assert_eq!(
             format_instant_reply(
-                &InstantIntent::Open("https://github.com/trending".into()),
+                &InstantIntent::Open {
+                    target: "https://github.com/trending".into(),
+                    switch: false,
+                },
                 Mode::Drive,
                 url_out,
                 "zh",
@@ -6469,7 +8001,10 @@ mod instant_reply_tests {
         let focus_out = "ok (focused running app QQ游戏)";
         assert_eq!(
             format_instant_reply(
-                &InstantIntent::Open("QQ游戏".into()),
+                &InstantIntent::Open {
+                    target: "QQ游戏".into(),
+                    switch: false,
+                },
                 Mode::Drive,
                 focus_out,
                 "zh",
@@ -6481,13 +8016,30 @@ mod instant_reply_tests {
         let paren_app = r"ok (opened Photoshop (Beta) (C:\Users\Admin\Desktop\Photoshop (Beta).lnk))";
         assert_eq!(
             format_instant_reply(
-                &InstantIntent::Open("Photoshop".into()),
+                &InstantIntent::Open {
+                    target: "Photoshop".into(),
+                    switch: false,
+                },
                 Mode::Drive,
                 paren_app,
                 "zh",
                 "打开Photoshop",
             ),
             "已打开 Photoshop (Beta)"
+        );
+
+        assert_eq!(
+            format_instant_reply(
+                &InstantIntent::Element {
+                    element: 3,
+                    name: "保存".into(),
+                },
+                Mode::Drive,
+                "ok (send_input: click)",
+                "zh",
+                "点保存",
+            ),
+            "已点击 保存"
         );
     }
 
@@ -6533,7 +8085,10 @@ mod instant_reply_tests {
         );
         assert_eq!(
             format_instant_reply(
-                &InstantIntent::Open("Safari".into()),
+                &InstantIntent::Open {
+                    target: "Safari".into(),
+                    switch: false,
+                },
                 Mode::Drive,
                 "ok (opened Safari)",
                 "en",

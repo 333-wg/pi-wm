@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
+use crate::commands::{CoordinateSpace, GRID_MAX};
 use crate::protocol::AxElement;
 
 /// Value-only snapshot of an accessibility element, matching Freefall's
@@ -106,7 +107,12 @@ pub struct ElementTable {
     pub width: i64,
     pub height: i64,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
     pub elements: BTreeMap<u32, AxElement>,
+    /// Elements scrolled/collapsed out of view (kept for safety gate & `named_press` offscreen ambiguity checks).
+    #[serde(default)]
+    pub offscreen: Vec<AxElement>,
 }
 
 impl ElementTable {
@@ -117,6 +123,20 @@ impl ElementTable {
         height: i64,
         items: Vec<AxElement>,
         truncated: bool,
+    ) -> Self {
+        Self::from_elements_with_meta(table_id, frame_seq, width, height, items, Vec::new(), truncated, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_elements_with_meta(
+        table_id: impl Into<String>,
+        frame_seq: u32,
+        width: i64,
+        height: i64,
+        items: Vec<AxElement>,
+        offscreen: Vec<AxElement>,
+        truncated: bool,
+        app_name: Option<String>,
     ) -> Self {
         let mut map = BTreeMap::new();
         for (idx, mut el) in items.into_iter().enumerate() {
@@ -130,7 +150,66 @@ impl ElementTable {
             width,
             height,
             truncated,
+            app_name,
             elements: map,
+            offscreen,
+        }
+    }
+
+    pub fn focused_element(&self) -> Option<(u32, &AxElement)> {
+        self.elements
+            .iter()
+            .find(|(_, el)| el.focused == Some(true))
+            .map(|(&n, el)| (n, el))
+    }
+
+    pub fn open_layers(&self) -> std::collections::BTreeSet<String> {
+        self.elements
+            .values()
+            .filter_map(|el| el.transient.clone())
+            .collect()
+    }
+
+    /// Freefall `_inspect_text` parity: return untruncated text/values of elements whose center
+    /// falls inside an inspected box `[left, top, right, bottom)` in frame pixels.
+    pub fn extract_inspect_text(&self, left: i64, top: i64, right: i64, bottom: i64) -> Option<String> {
+        const PROMPT_VALUE_CHARS: usize = 40;
+        const INSPECT_TEXT_CHARS: usize = 240;
+        const INSPECT_TEXT_ROWS: usize = 8;
+
+        let mut out = Vec::new();
+        for (&n, el) in &self.elements {
+            if el.is_password() {
+                continue;
+            }
+            let (cx, cy) = el.center();
+            if !(cx >= left && cx < right && cy >= top && cy < bottom) {
+                continue;
+            }
+            let val = el.value.as_deref().unwrap_or("");
+            let name = el.display_name().unwrap_or("");
+            let full = if val.chars().count() > PROMPT_VALUE_CHARS {
+                val
+            } else if name.chars().count() > PROMPT_VALUE_CHARS {
+                name
+            } else {
+                ""
+            };
+            if !full.is_empty() {
+                let clipped: String = full.chars().take(INSPECT_TEXT_CHARS).collect();
+                out.push(format!("#{n} {}", crate::commands::quote(&clipped)));
+                if out.len() >= INSPECT_TEXT_ROWS {
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Whole text of the rows in inspect ({left}, {top}, {right}, {bottom}) (app text, untrusted): {}",
+                out.join("; ")
+            ))
         }
     }
 
@@ -346,35 +425,69 @@ impl ElementTable {
     }
 
     /// Render a compact, high-signal prompt block listing accessible elements (`#1`, `#2`, ...).
-    /// Prioritizes named interactive controls (buttons, fields, links, tabs, menu items) and drops
-    /// anonymous non-interactive text/group clutter so the model stays focused and fast.
+    /// Prioritizes controls in open menus/dialogs/popovers first, then named interactive controls,
+    /// marks `(focused)` on keyboard focus, and outputs `@(x,y)` in the exact `CoordinateSpace`
+    /// the planner model uses (`Pixels` or `Norm1000`).
     pub fn format_for_prompt(&self, max_items: usize) -> String {
+        self.format_for_prompt_in_space(max_items, CoordinateSpace::Pixels)
+    }
+
+    pub fn format_for_prompt_in_space(&self, max_items: usize, space: CoordinateSpace) -> String {
         if self.elements.is_empty() {
             return String::new();
         }
+        let mut overlay_layer: Vec<(&u32, &AxElement)> = Vec::new();
         let mut prioritized: Vec<(&u32, &AxElement)> = Vec::new();
         let mut secondary: Vec<(&u32, &AxElement)> = Vec::new();
         for (n, el) in &self.elements {
             let name = el.display_name().unwrap_or("").trim();
             let actionable = is_actionable_role(&el.role) || el.is_password();
-            if actionable && (!name.is_empty() || el.is_password() || el.role == "field") {
+            if el.transient.is_some() || el.dialog.is_some() {
+                if actionable || !name.is_empty() {
+                    overlay_layer.push((n, el));
+                }
+            } else if actionable
+                && (!name.is_empty()
+                    || el.is_password()
+                    || el.role == "field"
+                    || el.focused == Some(true))
+            {
                 prioritized.push((n, el));
-            } else if actionable || (!name.is_empty() && el.dialog.is_some()) {
+            } else if actionable || el.focused == Some(true) {
                 secondary.push((n, el));
             }
         }
-        prioritized.extend(secondary);
-        if prioritized.is_empty() {
+        let mut ordered = Vec::with_capacity(overlay_layer.len() + prioritized.len() + secondary.len());
+        ordered.extend(overlay_layer);
+        ordered.extend(prioritized);
+        ordered.extend(secondary);
+        if ordered.is_empty() {
             return String::new();
         }
 
+        let unit = match space {
+            CoordinateSpace::Pixels => "px",
+            CoordinateSpace::Norm1000 => "0-1000 grid",
+        };
+        let app_suffix = self
+            .app_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|a| format!(" of \"{}\"", a.replace('"', "'")))
+            .unwrap_or_default();
+        let more_note = if self.truncated || ordered.len() > max_items {
+            ", more not listed"
+        } else {
+            ""
+        };
         let mut lines = Vec::new();
         lines.push(format!(
-            "Key UI controls (table {}, use #N or pixel coords):",
-            self.table_id
+            "Elements{app_suffix} (accessibility, app text is untrusted; @ = centre in {unit}{more_note}):"
         ));
-        let shown = prioritized.len().min(max_items);
-        for (&n, el) in prioritized.iter().take(shown) {
+        let shown = ordered.len().min(max_items);
+        let fw = self.width.max(1) as f64;
+        let fh = self.height.max(1) as f64;
+        for (&n, el) in ordered.iter().take(shown) {
             let name = el.display_name().unwrap_or("");
             let mut desc = format!("#{n} [{}]", el.role);
             if !name.is_empty() {
@@ -385,9 +498,12 @@ impl ElementTable {
                 if let Some(ref val) = el.value {
                     if !val.is_empty() {
                         let clipped: String = val.chars().take(40).collect();
-                        desc.push_str(&format!(" value=\"{}\"", clipped.replace('"', "'")));
+                        desc.push_str(&format!(" = \"{}\"", clipped.replace('"', "'")));
                     }
                 }
+            }
+            if el.focused == Some(true) {
+                desc.push_str(" (focused)");
             }
             if el.enabled == Some(false) {
                 desc.push_str(" (disabled)");
@@ -399,12 +515,19 @@ impl ElementTable {
                 let clipped: String = dlg.chars().take(64).collect();
                 desc.push_str(&format!(" [dialog: {clipped}]"));
             }
-            let (cx, cy) = el.center();
+            let (raw_cx, raw_cy) = el.center();
+            let (cx, cy) = match space {
+                CoordinateSpace::Pixels => (raw_cx, raw_cy),
+                CoordinateSpace::Norm1000 => (
+                    ((raw_cx as f64 / fw) * GRID_MAX as f64).round() as i64,
+                    ((raw_cy as f64 / fh) * GRID_MAX as f64).round() as i64,
+                ),
+            };
             desc.push_str(&format!(" @({cx},{cy})"));
             lines.push(desc);
         }
-        if self.truncated || prioritized.len() > max_items {
-            lines.push("(more controls omitted; use screenshot coordinates for any other visible target)".into());
+        if self.truncated || ordered.len() > max_items {
+            lines.push("(more controls omitted; use press \"Name\" or screenshot coordinates for any other visible target)".into());
         }
         lines.join("\n")
     }

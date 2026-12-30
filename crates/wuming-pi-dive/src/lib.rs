@@ -11,6 +11,7 @@ pub mod brain;
 pub mod clock;
 pub mod commands;
 pub mod decider;
+pub mod done_check;
 pub mod draw;
 pub mod edge_tts;
 pub mod elements;
@@ -19,19 +20,26 @@ pub mod instant;
 pub mod keys;
 pub mod links;
 pub mod live;
+pub mod live_echo;
 pub mod mac_core;
 pub mod mcp_server;
+pub mod named_press;
 pub mod notes_routines;
+pub mod open_sites;
 pub mod platform;
 pub mod pointer_lease;
 pub mod privacy;
 pub mod prompt;
 pub mod protocol;
 pub mod providers;
+pub mod readback;
+pub mod recover;
+pub mod redraw;
 pub mod safety;
 pub mod sayhand_frame;
 pub mod sayhand_phrases;
 pub mod settle;
+pub mod task_queue;
 pub mod vision_crops;
 pub mod win_core;
 
@@ -153,6 +161,117 @@ mod integration_tests {
             .await
             .unwrap();
         assert!(open2[0].contains("already_opened"));
+    }
+
+    #[tokio::test]
+    async fn freefall_parity_named_press_task_queue_readback_and_prompt_space() {
+        let dir = TempDir::new().unwrap();
+        let fake = Arc::new(FakeDesktopBackend::new());
+        let rt = PiDiveRuntime::with_backend(dir.path(), AiClient::new(), fake.clone());
+        let _ = rt.set_enabled(true, Some(vec!["local".into()]));
+
+        // 1. `press "Search"` cleanly refuses when ambiguous (`#1 field` vs `#2 button`),
+        //    `press button "Search"` disambiguates by role to `#2`, and `press "Password"` refuses password fields!
+        let ambig = rt
+            .act_lines(&[r#"press "Search""#.into()], Some(Mode::DryRun))
+            .await
+            .unwrap();
+        assert!(ambig[0].contains("2 controls are called"), "got {ambig:?}");
+
+        let by_role = rt
+            .act_lines(&[r#"press button "Search""#.into()], Some(Mode::DryRun))
+            .await
+            .unwrap();
+        assert!(by_role[0].starts_with("ok ("), "expected ok for press button \"Search\", got {by_role:?}");
+
+        let pw_refused = rt
+            .act_lines(&[r#"press "Password""#.into()], Some(Mode::DryRun))
+            .await
+            .unwrap();
+        assert!(pw_refused[0].contains("password"), "expected password refusal, got {pw_refused:?}");
+
+        // 2. Instant named-control 1ms press (`press Save`) works without LLM on a unique visible button!
+        fake.elements.lock().unwrap().push(AxElement {
+            n: Some(4),
+            role: "button".into(),
+            title: Some("Save".into()),
+            x: 520,
+            y: 60,
+            w: 80,
+            h: 36,
+            ..Default::default()
+        });
+        let _ = rt.observe().unwrap();
+        let t_named = rt
+            .start_task("press Save".into(), Some(Mode::DryRun), Some("fake:demo".into()), None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let done_named = rt.get_task(t_named.id).unwrap();
+        assert_eq!(done_named.state, "done");
+        assert!(done_named.steps.iter().any(|st| st.contains("本地即时口令")));
+
+        // 3. Multi-task checklist queue runs sequential items & skips already-checked items
+        let t_all_checked = rt
+            .start_task(
+                "- [x] scroll down\n- [x] scroll up".into(),
+                Some(Mode::DryRun),
+                Some("fake:demo".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let done_checked = rt.get_task(t_all_checked.id).unwrap();
+        assert_eq!(done_checked.state, "done");
+        assert_eq!(done_checked.summary.as_deref(), Some(task_queue::ALL_CHECKED));
+
+        let t_queue = rt
+            .start_task(
+                "Tasks:\n1. scroll down\n2. scroll up".into(),
+                Some(Mode::DryRun),
+                Some("fake:demo".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        let done_queue = rt.get_task(t_queue.id).unwrap();
+        assert_eq!(done_queue.state, "done");
+        assert!(
+            done_queue.summary.as_deref().unwrap_or("").contains("2/2"),
+            "expected 2/2 list report, got {:?}",
+            done_queue.summary
+        );
+
+        // 4. `perStepReadback` setting updates and persists cleanly
+        let st0 = rt.status_json();
+        assert_eq!(st0["settings"]["perStepReadback"], json!(true));
+        let updated = rt
+            .update_settings(json!({ "perStepReadback": false }))
+            .unwrap();
+        assert!(!updated.per_step_readback);
+        let updated2 = rt
+            .update_settings(json!({ "perStepReadback": true }))
+            .unwrap();
+        assert!(updated2.per_step_readback);
+
+        // 5. Coordinate-space-matched UIA prompt formatting + open layers first + focused marker
+        let (_, elements, _) = rt.observe().unwrap();
+        let norm_prompt = elements.format_for_prompt_in_space(20, CoordinateSpace::Norm1000);
+        assert!(norm_prompt.contains("@("));
+        let px_prompt = elements.format_for_prompt_in_space(20, CoordinateSpace::Pixels);
+        assert!(px_prompt.contains("@("));
+        assert_ne!(norm_prompt, px_prompt);
+
+        // 6. HiDPI `pointer_in_frame` maps global coordinates accurately into scaled frame pixels
+        let mapped = instant::pointer_in_frame(960.0, 540.0, [0.0, 0.0, 1920.0, 1080.0], [1088, 612]).unwrap();
+        assert_eq!(mapped, (544, 306));
+        assert!(instant::pointer_in_frame(-10.0, 50.0, [0.0, 0.0, 1920.0, 1080.0], [1088, 612]).is_none());
+
+        // 7. Curated `open_sites` fallback resolves English & Chinese roots
+        assert_eq!(instant::fallback_site_for_open("github"), Some("https://github.com"));
+        assert_eq!(instant::fallback_site_for_open("B站"), Some("https://www.bilibili.com"));
     }
 
     #[cfg(target_os = "windows")]

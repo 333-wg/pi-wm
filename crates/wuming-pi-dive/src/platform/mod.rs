@@ -106,6 +106,16 @@ pub trait DesktopBackend: Send + Sync {
     fn pointer_position(&self) -> Point;
     fn find_target_binding(&self, app_name: &str) -> Result<(TargetBinding, String), String>;
 
+    /// Find an active target app binding, or auto-launch known system apps in Background/Drive mode
+    /// (Freefall `clients/windows/src/launch.rs` parity). DryRun/Guide never auto-launch.
+    fn find_or_open_target_binding(
+        &self,
+        app_name: &str,
+        _mode: Mode,
+    ) -> Result<(TargetBinding, String), String> {
+        self.find_target_binding(app_name)
+    }
+
     /// Capture the screen (FullScreen or Private single-app fail-closed) with password manager blackout.
     fn capture_frame(
         &self,

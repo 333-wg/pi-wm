@@ -1232,6 +1232,38 @@ pub struct PersistentTeamTask {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PersistentTeamMemberActivity {
+    /// "tool" | "thinking" | "responding" | "approval" | "retrying" | "compacting"
+    pub kind: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistentTeamApproval {
+    pub id: String,
+    pub session_id: String,
+    pub workspace_id: String,
+    pub tool_call_id: String,
+    pub risk: String,
+    pub summary: String,
+    pub capabilities: Vec<Value>,
+    pub status: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PersistentTeamMember {
     pub id: String,
     pub name: String,
@@ -1255,6 +1287,10 @@ pub struct PersistentTeamMember {
     pub error: Option<String>,
     pub cost_usd: f64,
     pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<PersistentTeamMemberActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approvals: Option<Vec<PersistentTeamApproval>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1300,13 +1336,19 @@ pub struct PersistentAgentTeam {
     pub name: String,
     pub objective: String,
     pub revision: u64,
-    /// "running" | "completed" | "stopped"
+    /// "running" | "paused" | "awaiting_review" | "completed" | "stopped"
     pub status: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub members: Vec<PersistentTeamMember>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_requested_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_feedback: Option<String>,
     pub tasks: Vec<PersistentTeamTask>,
     pub messages: Vec<PersistentTeamMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1463,6 +1505,10 @@ pub enum SessionEvent {
         status: RunStatus,
         #[serde(skip_serializing_if = "Option::is_none")]
         error_message: Option<String>,
+    },
+    SessionTitleUpdated {
+        session_id: String,
+        title: String,
     },
 }
 

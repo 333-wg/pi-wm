@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browser;
+mod updates;
 
 use browser::{BrowserPreviewManager, BrowserRequest, BrowserState, BrowserTabEvent};
+use updates::{DesktopUpdateState, DesktopUpdater};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -12,7 +14,7 @@ use tao::{
     dpi::{LogicalSize, PhysicalPosition},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
-    window::{Icon, Theme, UserAttentionType, Window, WindowBuilder, WindowId},
+    window::{Icon, ResizeDirection, Theme, UserAttentionType, Window, WindowBuilder, WindowId},
 };
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
@@ -473,6 +475,87 @@ fn exclude_window_from_capture(hwnd: isize) {
 }
 
 #[cfg(windows)]
+fn show_window_system_menu(window: &Window) {
+    use tao::platform::windows::WindowExtWindows;
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn GetSystemMenu(hwnd: *mut std::ffi::c_void, b_revert: i32) -> *mut std::ffi::c_void;
+        fn EnableMenuItem(
+            hmenu: *mut std::ffi::c_void,
+            u_id_enable_item: u32,
+            u_enable: u32,
+        ) -> i32;
+        fn TrackPopupMenuEx(
+            hmenu: *mut std::ffi::c_void,
+            u_flags: u32,
+            x: i32,
+            y: i32,
+            hwnd: *mut std::ffi::c_void,
+            lptpm: *const std::ffi::c_void,
+        ) -> i32;
+        fn PostMessageW(
+            hwnd: *mut std::ffi::c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> i32;
+    }
+    const MF_BYCOMMAND: u32 = 0x0000_0000;
+    const MF_ENABLED: u32 = 0x0000_0000;
+    const MF_GRAYED: u32 = 0x0000_0001;
+    const SC_SIZE: u32 = 0xF000;
+    const SC_MOVE: u32 = 0xF010;
+    const SC_MINIMIZE: u32 = 0xF020;
+    const SC_MAXIMIZE: u32 = 0xF030;
+    const SC_CLOSE: u32 = 0xF060;
+    const SC_RESTORE: u32 = 0xF120;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const TPM_RETURNCMD: u32 = 0x0100;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+
+    let hwnd = window.hwnd() as *mut std::ffi::c_void;
+    if hwnd.is_null() {
+        return;
+    }
+    let maximized = window.is_maximized();
+    unsafe {
+        let mut pt = Point { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
+        let hmenu = GetSystemMenu(hwnd, 0);
+        if hmenu.is_null() {
+            return;
+        }
+        let restore_flag = if maximized { MF_ENABLED } else { MF_GRAYED };
+        let normal_flag = if maximized { MF_GRAYED } else { MF_ENABLED };
+        let _ = EnableMenuItem(hmenu, SC_RESTORE, MF_BYCOMMAND | restore_flag);
+        let _ = EnableMenuItem(hmenu, SC_MAXIMIZE, MF_BYCOMMAND | normal_flag);
+        let _ = EnableMenuItem(hmenu, SC_MOVE, MF_BYCOMMAND | normal_flag);
+        let _ = EnableMenuItem(hmenu, SC_SIZE, MF_BYCOMMAND | normal_flag);
+        let _ = EnableMenuItem(hmenu, SC_MINIMIZE, MF_BYCOMMAND | MF_ENABLED);
+        let _ = EnableMenuItem(hmenu, SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            hwnd,
+            std::ptr::null(),
+        );
+        if cmd > 0 {
+            let _ = PostMessageW(hwnd, WM_SYSCOMMAND, cmd as usize, 0);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn open_external_url(url: &str) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -530,6 +613,13 @@ enum UserEvent {
     SetTheme(String),
     OpenExternal(String),
     NotifyAttention,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
+    WindowStartDrag,
+    WindowStartResize(ResizeDirection),
+    WindowSyncState,
+    WindowShowSystemMenu,
     JarvisSetVisible(bool),
     JarvisResize { width: f64, height: f64 },
     JarvisStartDrag,
@@ -543,6 +633,30 @@ enum UserEvent {
         error: String,
     },
     BrowserEvent(BrowserTabEvent),
+    UpdateState(DesktopUpdateState),
+    UpdateReply {
+        req_id: String,
+        state: Option<DesktopUpdateState>,
+        error: Option<String>,
+    },
+    QuitForUpdate,
+}
+
+fn dispatch_window_state(main_webview: &WebView, maximized: bool) {
+    let flag = if maximized { "true" } else { "false" };
+    let script = format!(
+        "window.__wumingWindowStateDispatch && window.__wumingWindowStateDispatch({{ maximized: {flag} }});"
+    );
+    let _ = main_webview.evaluate_script(&script);
+}
+
+fn dispatch_update_message(main_webview: &WebView, payload: serde_json::Value) {
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let script = format!(
+            "window.__wumingUpdatesDispatch && window.__wumingUpdatesDispatch({json});"
+        );
+        let _ = main_webview.evaluate_script(&script);
+    }
 }
 
 fn dispatch_browser_message(main_webview: &WebView, payload: serde_json::Value) {
@@ -585,11 +699,60 @@ fn load_window_icon() -> Option<Icon> {
 fn build_desktop_bridge_script(token: &str, ws_url: &str, is_jarvis_widget: bool) -> String {
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
     let ws_json = serde_json::to_string(ws_url).unwrap_or_else(|_| "\"\"".into());
-    let version = env!("CARGO_PKG_VERSION");
-    let platform = if cfg!(windows) { "win32" } else { std::env::consts::OS };
-    let arch = std::env::consts::ARCH;
     let jarvis_widget_flag = if is_jarvis_widget { "true" } else { "false" };
     let jarvis_host_flag = if is_jarvis_widget { "false" } else { "true" };
+    let custom_window_chrome = cfg!(windows) && !is_jarvis_widget;
+    let window_chrome_flag = if custom_window_chrome { "true" } else { "false" };
+    let window_controls_js = if custom_window_chrome {
+        r#"(() => {
+      let maximized = false;
+      const listeners = new Set();
+      window.__wumingWindowStateDispatch = (state) => {
+        if (!state || typeof state !== "object") return;
+        const next = Boolean(state.maximized);
+        if (next === maximized) return;
+        maximized = next;
+        for (const cb of listeners) { try { cb(next); } catch (_) {} }
+      };
+      return {
+        minimize: () => {
+          try { window.ipc.postMessage(JSON.stringify({ type: "window_minimize" })); } catch (_) {}
+          return Promise.resolve();
+        },
+        toggleMaximize: () => {
+          try { window.ipc.postMessage(JSON.stringify({ type: "window_toggle_maximize" })); } catch (_) {}
+          return Promise.resolve();
+        },
+        close: () => {
+          try { window.ipc.postMessage(JSON.stringify({ type: "window_close" })); } catch (_) {}
+          return Promise.resolve();
+        },
+        isMaximized: () => maximized,
+        syncState: () => {
+          try { window.ipc.postMessage(JSON.stringify({ type: "window_sync_state" })); } catch (_) {}
+          return Promise.resolve();
+        },
+        onMaximizedChange: (cb) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+        startDrag: () => {
+          try { window.ipc.postMessage(JSON.stringify({ type: "window_drag" })); } catch (_) {}
+          return Promise.resolve();
+        },
+        startResize: (direction) => {
+          try { window.ipc.postMessage(JSON.stringify({ type: "window_resize", direction })); } catch (_) {}
+          return Promise.resolve();
+        },
+        showSystemMenu: () => {
+          try { window.ipc.postMessage(JSON.stringify({ type: "window_system_menu" })); } catch (_) {}
+          return Promise.resolve();
+        }
+      };
+    })()"#
+    } else {
+        "undefined"
+    };
 
     format!(
         r#"
@@ -619,17 +782,6 @@ fn build_desktop_bridge_script(token: &str, ws_url: &str, is_jarvis_widget: bool
       resolve(typeof data.path === "string" && data.path ? data.path : undefined);
     }});
   }}
-  const defaultUpdateState = {{
-    revision: 1,
-    status: "disabled",
-    disabledReason: "unconfigured",
-    currentVersion: "{version}",
-    platform: "{platform}",
-    arch: "{arch}",
-    autoCheck: false,
-    deferredUntil: 0,
-    progress: 0
-  }};
   window.wumingDesktop = {{
     connect: () => Promise.resolve(CONN),
     openExternal: (url) => {{
@@ -669,7 +821,8 @@ fn build_desktop_bridge_script(token: &str, ws_url: &str, is_jarvis_widget: bool
       }}
       return undefined;
     }},
-    windowChrome: false,
+    windowChrome: {window_chrome_flag},
+    windowControls: {window_controls_js},
     jarvisHost: {jarvis_host_flag},
     jarvisWidget: {jarvis_widget_flag},
     setJarvisVisible: (visible) => {{
@@ -696,11 +849,57 @@ fn build_desktop_bridge_script(token: &str, ws_url: &str, is_jarvis_widget: bool
       }},
       onOpen: noopUnsub
     }},
-    updates: {{
-      invoke: () => Promise.resolve(defaultUpdateState),
-      onState: noopUnsub,
-      onOpen: noopUnsub
-    }},
+    updates: (() => {{
+      const pending = new Map();
+      const stateListeners = new Set();
+      const openListeners = new Set();
+      let reqSeq = 1;
+      window.__wumingUpdatesDispatch = (msg) => {{
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "reply") {{
+          const entry = pending.get(msg.reqId);
+          if (!entry) return;
+          pending.delete(msg.reqId);
+          if (entry.timer) clearTimeout(entry.timer);
+          if (msg.error) entry.reject(new Error(String(msg.error)));
+          else entry.resolve(msg.state);
+          return;
+        }}
+        if (msg.type === "state" && msg.state) {{
+          for (const cb of stateListeners) {{ try {{ cb(msg.state); }} catch (_) {{}} }}
+          return;
+        }}
+        if (msg.type === "open") {{
+          for (const cb of openListeners) {{ try {{ cb(); }} catch (_) {{}} }}
+        }}
+      }};
+      return {{
+        invoke: (action, value) => new Promise((resolve, reject) => {{
+          const reqId = `upd_${{reqSeq++}}`;
+          const timeoutMs = action === "install" ? 0 : action === "check" ? 65000 : 15000;
+          const timer = timeoutMs > 0 ? setTimeout(() => {{
+            pending.delete(reqId);
+            reject(new Error("更新服务响应超时"));
+          }}, timeoutMs) : 0;
+          pending.set(reqId, {{ resolve, reject, timer }});
+          try {{
+            window.ipc.postMessage(JSON.stringify({{ type: "updates_invoke", reqId, action, value }}));
+          }} catch (err) {{
+            if (timer) clearTimeout(timer);
+            pending.delete(reqId);
+            reject(err);
+          }}
+        }}),
+        onState: (cb) => {{
+          stateListeners.add(cb);
+          return () => stateListeners.delete(cb);
+        }},
+        onOpen: (cb) => {{
+          openListeners.add(cb);
+          return () => openListeners.delete(cb);
+        }}
+      }};
+    }})(),
     browser: (() => {{
       const pending = new Map();
       const listeners = new Set();
@@ -927,6 +1126,7 @@ fn run_app(data_dir: PathBuf, wait_for_port: bool) -> Result<(), Box<dyn std::er
     let _ = store.ensure_default_workspace();
     let orch = Orchestrator::new(store);
     let orch_for_exit = orch.clone();
+    let orch_for_updates = orch.clone();
     let shutdown = CancellationToken::new();
 
     let (_poller, _team_scheduler) = {
@@ -986,10 +1186,34 @@ fn run_app(data_dir: PathBuf, wait_for_port: bool) -> Result<(), Box<dyn std::er
     install_macos_menu_bar();
     let proxy = event_loop.create_proxy();
 
+    let proxy_for_update_state = proxy.clone();
+    let proxy_for_update_quit = proxy.clone();
+    let desktop_updater = DesktopUpdater::from_runtime_env(
+        data_dir.clone(),
+        Arc::new(move |state| {
+            let _ = proxy_for_update_state.send_event(UserEvent::UpdateState(state));
+        }),
+        Arc::new(move || orch_for_updates.update_activity_snapshot()),
+        Arc::new(move || {
+            let _ = proxy_for_update_quit.send_event(UserEvent::QuitForUpdate);
+        }),
+    );
+    {
+        let _enter = rt.enter();
+        desktop_updater.spawn_background_scheduler(shutdown.clone());
+    }
+    let rt_handle_ipc = rt.handle().clone();
+    let updater_for_ipc = desktop_updater.clone();
+
     let mut wb = WindowBuilder::new()
         .with_title("Pi-Wm")
         .with_inner_size(LogicalSize::new(1320.0, 860.0))
         .with_min_inner_size(LogicalSize::new(920.0, 620.0));
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        wb = wb.with_decorations(false).with_undecorated_shadow(true);
+    }
     if let Some(icon) = load_window_icon() {
         wb = wb.with_window_icon(Some(icon));
     }
@@ -1061,6 +1285,35 @@ fn run_app(data_dir: PathBuf, wait_for_port: bool) -> Result<(), Box<dyn std::er
                     Some("notify") => {
                         let _ = proxy_ipc.send_event(UserEvent::NotifyAttention);
                     }
+                    Some("window_minimize") => {
+                        let _ = proxy_ipc.send_event(UserEvent::WindowMinimize);
+                    }
+                    Some("window_toggle_maximize") => {
+                        let _ = proxy_ipc.send_event(UserEvent::WindowToggleMaximize);
+                    }
+                    Some("window_close") => {
+                        let _ = proxy_ipc.send_event(UserEvent::WindowClose);
+                    }
+                    Some("window_drag") => {
+                        let _ = proxy_ipc.send_event(UserEvent::WindowStartDrag);
+                    }
+                    Some("window_resize") => {
+                        let dir = match val.get("direction").and_then(|v| v.as_str()) {
+                            Some("North") => Some(ResizeDirection::North),
+                            Some("NorthWest") => Some(ResizeDirection::NorthWest),
+                            Some("NorthEast") => Some(ResizeDirection::NorthEast),
+                            _ => None,
+                        };
+                        if let Some(direction) = dir {
+                            let _ = proxy_ipc.send_event(UserEvent::WindowStartResize(direction));
+                        }
+                    }
+                    Some("window_sync_state") => {
+                        let _ = proxy_ipc.send_event(UserEvent::WindowSyncState);
+                    }
+                    Some("window_system_menu") => {
+                        let _ = proxy_ipc.send_event(UserEvent::WindowShowSystemMenu);
+                    }
                     Some("jarvis_visible") => {
                         let vis = val.get("visible").and_then(|v| v.as_bool()).unwrap_or(false);
                         let _ = proxy_ipc.send_event(UserEvent::JarvisSetVisible(vis));
@@ -1096,6 +1349,36 @@ fn run_app(data_dir: PathBuf, wait_for_port: bool) -> Result<(), Box<dyn std::er
                                     });
                                 }
                             }
+                        }
+                    }
+                    Some("updates_invoke") => {
+                        if let (Some(req_id), Some(action)) = (
+                            val.get("reqId").and_then(|v| v.as_str()),
+                            val.get("action").and_then(|v| v.as_str()),
+                        ) {
+                            let req_id = req_id.to_string();
+                            let action = action.to_string();
+                            let value = val.get("value").and_then(|v| v.as_bool());
+                            let upd = updater_for_ipc.clone();
+                            let prx = proxy_ipc.clone();
+                            rt_handle_ipc.spawn(async move {
+                                match upd.dispatch(&action, value).await {
+                                    Ok(state) => {
+                                        let _ = prx.send_event(UserEvent::UpdateReply {
+                                            req_id,
+                                            state: Some(state),
+                                            error: None,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = prx.send_event(UserEvent::UpdateReply {
+                                            req_id,
+                                            state: None,
+                                            error: Some(err),
+                                        });
+                                    }
+                                }
+                            });
                         }
                     }
                     _ => {}
@@ -1202,6 +1485,7 @@ fn run_app(data_dir: PathBuf, wait_for_port: bool) -> Result<(), Box<dyn std::er
     }
 
     let mut applied_theme: Option<String> = None;
+    let mut last_maximized = window.is_maximized();
     let mut jarvis_cur_w = jarvis_init_w;
     let mut jarvis_cur_h = jarvis_init_h;
 
@@ -1219,6 +1503,11 @@ fn run_app(data_dir: PathBuf, wait_for_port: bool) -> Result<(), Box<dyn std::er
                         position: WryPhysicalPosition::new(0, 0).into(),
                         size: WryPhysicalSize::new(size.width, size.height).into(),
                     });
+                    let now_maximized = window.is_maximized();
+                    if now_maximized != last_maximized {
+                        last_maximized = now_maximized;
+                        dispatch_window_state(&main_webview, now_maximized);
+                    }
                 }
             }
             Event::WindowEvent {
@@ -1232,6 +1521,11 @@ fn run_app(data_dir: PathBuf, wait_for_port: bool) -> Result<(), Box<dyn std::er
                         size: WryPhysicalSize::new(new_inner_size.width, new_inner_size.height)
                             .into(),
                     });
+                    let now_maximized = window.is_maximized();
+                    if now_maximized != last_maximized {
+                        last_maximized = now_maximized;
+                        dispatch_window_state(&main_webview, now_maximized);
+                    }
                 }
             }
             Event::WindowEvent {
@@ -1354,6 +1648,45 @@ fn run_app(data_dir: PathBuf, wait_for_port: bool) -> Result<(), Box<dyn std::er
                     window.request_user_attention(Some(UserAttentionType::Informational));
                 }
             }
+            Event::UserEvent(UserEvent::WindowMinimize) => {
+                window.set_minimized(true);
+            }
+            Event::UserEvent(UserEvent::WindowToggleMaximize) => {
+                let next = !window.is_maximized();
+                window.set_maximized(next);
+                let now_maximized = window.is_maximized();
+                if now_maximized != last_maximized {
+                    last_maximized = now_maximized;
+                    dispatch_window_state(&main_webview, now_maximized);
+                }
+            }
+            Event::UserEvent(UserEvent::WindowClose) => {
+                browser_preview.hide_all();
+                shutdown.cancel();
+                orch_for_exit.shutdown();
+                phone_for_exit.close_sync();
+                if let Some((jw, _)) = &jarvis_host {
+                    jw.set_visible(false);
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::WindowStartDrag) => {
+                let _ = window.drag_window();
+            }
+            Event::UserEvent(UserEvent::WindowStartResize(direction)) => {
+                if !window.is_maximized() {
+                    let _ = window.drag_resize_window(direction);
+                }
+            }
+            Event::UserEvent(UserEvent::WindowSyncState) => {
+                let now_maximized = window.is_maximized();
+                last_maximized = now_maximized;
+                dispatch_window_state(&main_webview, now_maximized);
+            }
+            Event::UserEvent(UserEvent::WindowShowSystemMenu) => {
+                #[cfg(windows)]
+                show_window_system_menu(&window);
+            }
             Event::UserEvent(UserEvent::OpenExternal(url)) => {
                 if is_external_http_url(&url) {
                     open_external_url(&url);
@@ -1422,6 +1755,41 @@ fn run_app(data_dir: PathBuf, wait_for_port: bool) -> Result<(), Box<dyn std::er
                 window.set_minimized(false);
                 window.set_visible(true);
                 window.set_focus();
+            }
+            Event::UserEvent(UserEvent::UpdateState(state)) => {
+                dispatch_update_message(
+                    &main_webview,
+                    serde_json::json!({
+                        "type": "state",
+                        "state": state,
+                    }),
+                );
+            }
+            Event::UserEvent(UserEvent::UpdateReply {
+                req_id,
+                state,
+                error,
+            }) => {
+                dispatch_update_message(
+                    &main_webview,
+                    serde_json::json!({
+                        "type": "reply",
+                        "reqId": req_id,
+                        "state": state,
+                        "error": error,
+                    }),
+                );
+            }
+            Event::UserEvent(UserEvent::QuitForUpdate) => {
+                browser_preview.hide_all();
+                shutdown.cancel();
+                orch_for_exit.shutdown();
+                phone_for_exit.close_sync();
+                if let Some((jw, _)) = &jarvis_host {
+                    jw.set_visible(false);
+                }
+                window.set_visible(false);
+                *control_flow = ControlFlow::Exit;
             }
             _ => {}
         }

@@ -319,6 +319,7 @@ pub fn init_extended_schema(conn: &Connection) -> Result<(), StoreError> {
         "ALTER TABLE sessions ADD COLUMN context_usage_json TEXT",
         "ALTER TABLE sessions ADD COLUMN compaction_first_kept_seq INTEGER",
         "ALTER TABLE sessions ADD COLUMN compaction_summary TEXT",
+        "ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT 'default'",
         "ALTER TABLE models ADD COLUMN model_kind TEXT NOT NULL DEFAULT 'chat'",
         "ALTER TABLE models ADD COLUMN context_mode TEXT",
         "ALTER TABLE models ADD COLUMN thinking_override_json TEXT",
@@ -408,15 +409,15 @@ impl Store {
         up_to_seq: Option<i64>,
     ) -> Result<SessionRecord, StoreError> {
         let src = self.get_session(source_session_id)?;
-        let title = new_title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("{} (分支)", src.title));
+        let title = match new_title.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => Some(explicit.to_string()),
+            None if crate::is_default_session_title(&src.title) => None,
+            None => Some(format!("{} (分支)", src.title)),
+        };
 
         let forked = self.create_session(
             &src.workspace_id,
-            Some(&title),
+            title.as_deref(),
             &src.model_profile_id,
             src.sandbox_policy,
             src.approval_policy,
@@ -3219,6 +3220,13 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn count_queued_followups(&self) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM queued_followups", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn pop_next_followup(&self, session_id: &str) -> Result<Option<QueuedFollowUpRecord>, StoreError> {
